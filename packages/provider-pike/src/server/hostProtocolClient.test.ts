@@ -63,7 +63,7 @@ describe("hostProtocolSchema & HostProtocolClient", () => {
     }
   });
 
-  it.effect(
+  it.live(
     "negotiates daemon_attach handshake over AF_UNIX, streams ordered patches, and correlates host_request/host_response",
     () =>
       Effect.gen(function* () {
@@ -171,7 +171,6 @@ describe("hostProtocolSchema & HostProtocolClient", () => {
             session_mode: "new",
             cwd: tempDir,
             allow_interactions: true,
-            async_mcp_startup: true,
             history_projection: "metadata_only",
           },
         });
@@ -214,7 +213,7 @@ describe("hostProtocolSchema & HostProtocolClient", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("fails stream immediately when ReadModelPatch revision skips monotonically", () =>
+  it.live("fails stream immediately when ReadModelPatch revision skips monotonically", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-rev-gap-" });
@@ -276,7 +275,7 @@ describe("hostProtocolSchema & HostProtocolClient", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("fails fast on protocol_version mismatch during handshake", () =>
+  it.live("fails fast on protocol_version mismatch during handshake", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-proto-err-" });

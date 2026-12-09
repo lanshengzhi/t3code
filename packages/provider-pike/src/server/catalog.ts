@@ -351,13 +351,22 @@ export function buildPikeWorkspaceOverlay(
   readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
   readonly workspaceModels: ReadonlyArray<ServerProviderModel> | undefined;
 } {
-  const skills = workspace.skills.map(mapPikeSkill).filter(Predicate.isNotUndefined);
+  const trustClampedNever = settings.projectTrustPolicy === "never";
+  const skills = workspace.skills
+    .filter((skill) => !trustClampedNever || skill.scope !== "project")
+    .map(mapPikeSkill)
+    .filter(Predicate.isNotUndefined);
   const slashCommands = workspace.slash_commands
+    .filter((cmd) => !trustClampedNever || cmd.scope !== "project")
     .map(mapPikeSlashCommand)
     .filter(Predicate.isNotUndefined);
 
   let workspaceModels: ReadonlyArray<ServerProviderModel> | undefined;
-  if (workspace.project_trust.trusted && workspace.workspace_models !== undefined) {
+  if (
+    !trustClampedNever &&
+    workspace.project_trust.trusted &&
+    workspace.workspace_models !== undefined
+  ) {
     const defaults = resolvePikeOptionDefaults(machineProbe, settings, workspace.default_codemode);
     const mapped = mapPikeProbeModels({
       models: workspace.workspace_models,

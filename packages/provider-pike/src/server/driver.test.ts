@@ -53,7 +53,7 @@ const createPikeInstance = (
   });
 
 describe("PikeDriver", () => {
-  it.effect(
+  it.live(
     "probes ready catalog offline-first from verbatim fixture 05 with honest M1 capabilities",
     () =>
       Effect.gen(function* () {
@@ -147,7 +147,7 @@ describe("PikeDriver", () => {
       }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 
-  it.effect(
+  it.live(
     "reports warning + unauthenticated with CLI setup hints and 0600 diagnostic from fixture 06",
     () =>
       Effect.gen(function* () {
@@ -176,7 +176,7 @@ describe("PikeDriver", () => {
       }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 
-  it.effect("degrades ready catalog to warning when 0600 credential diagnostic is present", () =>
+  it.live("degrades ready catalog to warning when 0600 credential diagnostic is present", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-0600-ready-" });
@@ -208,7 +208,7 @@ describe("PikeDriver", () => {
     }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 
-  it.effect("reports error when Pike binary is missing", () =>
+  it.live("reports error when Pike binary is missing", () =>
     Effect.gen(function* () {
       const instance = yield* createPikeInstance({
         binaryPath: "/nonexistent/path/to/pike-binary",
@@ -225,40 +225,39 @@ describe("PikeDriver", () => {
     }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 
-  it.effect(
-    "reports error with broken compatibilityAdvisory on incompatible protocol_version",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-proto-" });
-        const payload05 = JSON.parse(readFixture("05_probe_ready_catalog.json")) as Record<
-          string,
-          unknown
-        >;
-        const incompatible = JSON.stringify({
-          ...payload05,
-          protocol_version: 2,
-        });
+  it.live("reports error with broken compatibilityAdvisory on incompatible protocol_version", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-proto-" });
+      const payload05 = JSON.parse(readFixture("05_probe_ready_catalog.json")) as Record<
+        string,
+        unknown
+      >;
+      const incompatible = JSON.stringify({
+        ...payload05,
+        protocol_version: 2,
+      });
 
-        const binaryPath = writeFakeCli({
-          directory: tempDir,
-          name: "pike",
-          source: `process.stdout.write(${JSON.stringify(incompatible)});`,
-        });
+      const binaryPath = writeFakeCli({
+        directory: tempDir,
+        name: "pike",
+        source: `process.stdout.write(${JSON.stringify(incompatible)});`,
+      });
 
-        const instance = yield* createPikeInstance({ binaryPath });
-        const snapshot = yield* instance.snapshot.refresh;
+      const instance = yield* createPikeInstance({ binaryPath });
+      const snapshot = yield* instance.snapshot.refresh;
 
-        assert.strictEqual(snapshot.installed, true);
-        assert.strictEqual(snapshot.status, "error");
-        assert.deepStrictEqual(snapshot.models, []);
-        assert.isDefined(snapshot.compatibilityAdvisory);
-        assert.strictEqual(snapshot.compatibilityAdvisory!.status, "broken");
-        assert.include(snapshot.compatibilityAdvisory!.message ?? "", "protocol version 2");
-      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+      assert.strictEqual(snapshot.installed, true);
+      assert.strictEqual(snapshot.status, "error");
+      assert.deepStrictEqual(snapshot.models, []);
+      assert.isDefined(snapshot.compatibilityAdvisory);
+      assert.strictEqual(snapshot.compatibilityAdvisory!.status, "broken");
+      assert.isNull(snapshot.compatibilityAdvisory!.recommendedRange);
+      assert.include(snapshot.compatibilityAdvisory!.message ?? "", "protocol version 2");
+    }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 
-  it.effect("reports error when host compatibility policy rates binary version broken", () =>
+  it.live("reports error when host compatibility policy rates binary version broken", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-compat-" });
@@ -293,7 +292,7 @@ describe("PikeDriver", () => {
     ),
   );
 
-  it.effect("passes --refresh on explicit refreshModels() and publishes updated models", () =>
+  it.live("passes --refresh on explicit refreshModels() and publishes updated models", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-refresh-" });
@@ -336,7 +335,7 @@ describe("PikeDriver", () => {
     }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 
-  it.effect(
+  it.live(
     "supports daemonSocketPath using verbatim fixture 07 daemon_probe and daemon_workspace_snapshot frames",
     () =>
       Effect.gen(function* () {
@@ -511,7 +510,7 @@ describe("PikeDriver", () => {
     }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 
-  it.effect("passes --cwd on CLI snapshotForCwd and exposes trusted-only workspaceModels", () =>
+  it.live("passes --cwd on CLI snapshotForCwd and exposes trusted-only workspaceModels", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-cli-cwd-" });
@@ -551,55 +550,64 @@ describe("PikeDriver", () => {
         ws.skills.map((s) => s.name),
         ["repo-skill"],
       );
+
+      // projectTrustPolicy: "never" clamps trusted CLI fallback payloads so workspace
+      // models and project-scoped skills/commands never leak.
+      const neverInstance = yield* createPikeInstance({
+        binaryPath,
+        projectTrustPolicy: "never",
+      });
+      yield* neverInstance.snapshot.refresh;
+      const clampedWs = yield* neverInstance.snapshotForCwd!("/tmp/trusted-cli-project");
+      assert.isUndefined(clampedWs.workspaceModels);
+      assert.isFalse(clampedWs.skills.some((s) => s.name === "repo-skill"));
     }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 
-  it.effect(
-    "plans selection transitions cleanly for model/thinking/cacheRetention vs codemode",
-    () =>
-      Effect.gen(function* () {
-        const instance = yield* createPikeInstance({
-          binaryPath: "/nonexistent/pike-unused",
-        });
-        const capabilities = yield* instance.orchestrationAdapter.getCapabilities();
-        const base = {
-          instanceId: ProviderInstanceId.make("pike"),
-          model: "anth/claude-sonnet-4",
+  it.live("plans selection transitions cleanly for model/thinking/cacheRetention vs codemode", () =>
+    Effect.gen(function* () {
+      const instance = yield* createPikeInstance({
+        binaryPath: "/nonexistent/pike-unused",
+      });
+      const capabilities = yield* instance.orchestrationAdapter.getCapabilities();
+      const base = {
+        instanceId: ProviderInstanceId.make("pike"),
+        model: "anth/claude-sonnet-4",
+        options: [
+          { id: "thinking", value: "low" },
+          { id: "codemode", value: "off" },
+          { id: "cacheRetention", value: "short" },
+        ],
+      };
+
+      const nextTurnPlan = yield* instance.orchestrationAdapter.planSelectionTransition({
+        current: base,
+        target: {
+          ...base,
+          model: "oai_gw/gpt-5",
+          options: [
+            { id: "thinking", value: "high" },
+            { id: "codemode", value: "off" },
+            { id: "cacheRetention", value: "long" },
+          ],
+        },
+        sessionCapabilities: capabilities,
+      });
+      assert.deepStrictEqual(nextTurnPlan, { type: "apply_on_next_turn" });
+
+      const codemodePlan = yield* instance.orchestrationAdapter.planSelectionTransition({
+        current: base,
+        target: {
+          ...base,
           options: [
             { id: "thinking", value: "low" },
-            { id: "codemode", value: "off" },
+            { id: "codemode", value: "on" },
             { id: "cacheRetention", value: "short" },
           ],
-        };
-
-        const nextTurnPlan = yield* instance.orchestrationAdapter.planSelectionTransition({
-          current: base,
-          target: {
-            ...base,
-            model: "oai_gw/gpt-5",
-            options: [
-              { id: "thinking", value: "high" },
-              { id: "codemode", value: "off" },
-              { id: "cacheRetention", value: "long" },
-            ],
-          },
-          sessionCapabilities: capabilities,
-        });
-        assert.deepStrictEqual(nextTurnPlan, { type: "apply_on_next_turn" });
-
-        const codemodePlan = yield* instance.orchestrationAdapter.planSelectionTransition({
-          current: base,
-          target: {
-            ...base,
-            options: [
-              { id: "thinking", value: "low" },
-              { id: "codemode", value: "on" },
-              { id: "cacheRetention", value: "short" },
-            ],
-          },
-          sessionCapabilities: capabilities,
-        });
-        assert.deepStrictEqual(codemodePlan, { type: "restart_session" });
-      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+        },
+        sessionCapabilities: capabilities,
+      });
+      assert.deepStrictEqual(codemodePlan, { type: "restart_session" });
+    }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 });

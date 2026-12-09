@@ -40,7 +40,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { PikeSettings } from "../settings.ts";
-import { PikeAdapterV2Driver } from "./adapter.ts";
+import { makePikeAdapterV2 } from "./adapter.ts";
 
 const decodePikeSettings = Schema.decodeSync(PikeSettings);
 
@@ -332,17 +332,14 @@ describe("PikeAdapterV2", () => {
           transcript,
         });
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          accentColor: undefined,
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({
+          settings: decodePikeSettings({
             enabled: true,
             daemonSocketPath: socketPath,
             promptCacheScope: "session",
           }),
+          environment: {},
         });
 
         const selection: ModelSelection = {
@@ -558,13 +555,10 @@ describe("PikeAdapterV2", () => {
           transcript,
         });
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          accentColor: undefined,
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
         });
 
         const selection: ModelSelection = {
@@ -945,13 +939,10 @@ describe("PikeAdapterV2", () => {
             }),
         );
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          accentColor: undefined,
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
         });
 
         const baseSelection: ModelSelection = {
@@ -1134,13 +1125,10 @@ describe("PikeAdapterV2", () => {
             }),
         );
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          accentColor: undefined,
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
         });
 
         const exit = yield* Effect.exit(
@@ -1278,13 +1266,10 @@ describe("PikeAdapterV2", () => {
           }),
       );
 
-      const adapter = yield* PikeAdapterV2Driver.create({
+      const adapter = yield* makePikeAdapterV2({
         instanceId: PIKE_INSTANCE_ID,
-        displayName: "Pike",
-        accentColor: undefined,
-        environment: [],
-        enabled: true,
-        config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+        settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+        environment: {},
       });
 
       const selection: ModelSelection = {
@@ -1459,13 +1444,10 @@ describe("PikeAdapterV2", () => {
             }),
         );
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          accentColor: undefined,
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
         });
 
         const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
@@ -1518,7 +1500,7 @@ describe("PikeAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 
-  it.effect(
+  it.live(
     "accumulates OpenAI-style continuation assistant_tool_call_delta patches that omit id and name by index",
     () =>
       Effect.gen(function* () {
@@ -1644,13 +1626,10 @@ describe("PikeAdapterV2", () => {
             }),
         );
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          accentColor: undefined,
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
         });
 
         const selection: ModelSelection = {
@@ -1707,6 +1686,940 @@ describe("PikeAdapterV2", () => {
               event.turnItem.input === "echo ok",
           ),
         );
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live("unwraps deferred tool_call UI identity on tool_started and tool_completed", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-deferred-unwrap-" });
+      const socketPath = NodePath.join(tempDir, "daemon.sock");
+      const fixture01Raw = NodeFS.readFileSync(
+        NodeURL.fileURLToPath(
+          new URL("./__fixtures__/01_handshake_and_turn_streaming.jsonl", import.meta.url),
+        ),
+        "utf8",
+      );
+      const snapshotEvent = fixture01Raw
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { dir: string; frame: Record<string, unknown> })
+        .find((entry) => entry.dir === "s2c" && entry.frame.event === "snapshot")!.frame;
+
+      yield* Effect.acquireRelease(
+        Effect.callback<NodeNet.Server>((resume) => {
+          const srv = NodeNet.createServer((socket) => {
+            let buffer = "";
+            socket.on("data", (chunk) => {
+              buffer += chunk.toString("utf8");
+              const parts = buffer.split("\n");
+              buffer = parts.pop() ?? "";
+              for (const raw of parts) {
+                if (!raw.trim()) continue;
+                const req = JSON.parse(raw) as Record<string, unknown>;
+                const cmd = String(req.command ?? "");
+                const params = (req.params ?? {}) as Record<string, unknown>;
+                if (cmd === "daemon_attach") {
+                  socket.write(
+                    JSON.stringify({
+                      id: req.id,
+                      type: "response",
+                      command: "daemon_attach",
+                      success: true,
+                      data: {
+                        key: String(params.key),
+                        session_id: "sid_unwrap",
+                        session_locator: "",
+                        cwd: tempDir,
+                        model: "anth/claude-golden",
+                        reused: false,
+                        pike_version: "0.1.0",
+                        protocol_version: 1,
+                        capabilities: ["host_protocol_v1", "live_tool_call_delta"],
+                        history_projection: "metadata_only",
+                      },
+                    }) +
+                      "\n" +
+                      JSON.stringify(snapshotEvent) +
+                      "\n",
+                  );
+                } else if (cmd === "submit_prompt") {
+                  const frames = [
+                    {
+                      id: req.id,
+                      type: "response",
+                      command: "submit_prompt",
+                      success: true,
+                      data: { queued: false, turn_id: "turn_unwrap_1" },
+                    },
+                    {
+                      type: "event",
+                      event: "patch",
+                      revision: 1,
+                      patch: {
+                        kind: "prompt_admitted",
+                        prompt: "list tasks",
+                        synthetic: false,
+                        turn_id: "turn_unwrap_1",
+                      },
+                    },
+                    {
+                      type: "event",
+                      event: "patch",
+                      revision: 2,
+                      patch: {
+                        kind: "assistant_tool_call_delta",
+                        index: 0,
+                        id: "call_deferred_1",
+                        name: "tool_call",
+                        arguments_delta:
+                          '{"name":"mcp__t3-code__list_tasks","arguments":{"status":"open"}}',
+                      },
+                    },
+                    {
+                      type: "event",
+                      event: "patch",
+                      revision: 3,
+                      patch: {
+                        kind: "tool_started",
+                        tool: {
+                          tool_call_id: "call_deferred_1",
+                          tool_name: "mcp__t3-code__list_tasks",
+                          arguments_json: '{"status":"open"}',
+                          running: true,
+                        },
+                      },
+                    },
+                    {
+                      type: "event",
+                      event: "patch",
+                      revision: 4,
+                      patch: {
+                        kind: "tool_completed",
+                        tool_call_id: "call_deferred_1",
+                        record_id: "rec_tool_deferred_1",
+                        parent_id: "rec_assistant_1",
+                        timestamp: "2026-12-09T12:00:02Z",
+                        turn_id: "turn_unwrap_1",
+                        record: {
+                          type: "tool_result",
+                          tool_call_id: "call_deferred_1",
+                          tool_name: "mcp__t3-code__list_tasks",
+                          arguments_json: '{"status":"open"}',
+                          success: true,
+                          content: '{"tasks":[]}',
+                        },
+                      },
+                    },
+                    {
+                      type: "event",
+                      event: "patch",
+                      revision: 5,
+                      patch: {
+                        kind: "run_finished",
+                        outcome: "completed",
+                        finish_reason: "stop",
+                        turn_id: "turn_unwrap_1",
+                        prompt_dropped: false,
+                      },
+                    },
+                  ];
+                  socket.write(frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n");
+                }
+              }
+            });
+          });
+          srv.listen(socketPath, () => resume(Effect.succeed(srv)));
+        }),
+        (srv) =>
+          Effect.callback<void>((resume) => {
+            srv.close(() => resume(Effect.void));
+          }),
+      );
+
+      const adapter = yield* makePikeAdapterV2({
+        instanceId: PIKE_INSTANCE_ID,
+        settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+        environment: {},
+      });
+      const selection: ModelSelection = {
+        instanceId: PIKE_INSTANCE_ID,
+        model: "anth/claude-golden",
+      };
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: tempDir,
+      });
+      const session = yield* adapter.openSession({
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: selection,
+        runtimePolicy,
+      });
+      const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* Stream.runForEach(session.events, (event) => Queue.offer(eventQueue, event)).pipe(
+        Effect.forkScoped,
+      );
+      const providerThread = yield* session.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: selection,
+        runtimePolicy,
+        providerSessionId: SESSION_ID,
+      });
+      yield* session.startTurn(
+        makeTurnInput({
+          appThread: makeAppThread(tempDir, selection),
+          providerThread,
+          runOrdinal: 1,
+          prompt: "list tasks",
+          modelSelection: selection,
+          cwd: tempDir,
+        }),
+      );
+
+      const collected = yield* collectUntilTerminal(eventQueue);
+      const dynamicTools = collected
+        .filter(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool",
+        )
+        .map((event) => (event.type === "turn_item.updated" ? event.turnItem : null));
+      const runningUpdates = dynamicTools.filter((item) => item?.status === "running");
+      const runningUpdate = runningUpdates.at(-1);
+      const completedUpdate = dynamicTools.find((item) => item?.status === "completed");
+      assert.isAtLeast(runningUpdates.length, 2);
+      assert.isDefined(runningUpdate);
+      assert.isDefined(completedUpdate);
+      if (runningUpdate?.type === "dynamic_tool") {
+        assert.strictEqual(runningUpdate.toolName, "mcp__t3-code__list_tasks");
+        assert.strictEqual(runningUpdate.title, "mcp__t3-code__list_tasks");
+        assert.deepStrictEqual(runningUpdate.input, { status: "open" });
+      }
+      if (completedUpdate?.type === "dynamic_tool") {
+        assert.strictEqual(completedUpdate.toolName, "mcp__t3-code__list_tasks");
+        assert.strictEqual(completedUpdate.title, "mcp__t3-code__list_tasks");
+      }
+    }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "projects coalesced turn/steer patches delivered in the same chunk as RPC responses and rolls back failed submit_prompt",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-coalesced-race-" });
+        const socketPath = NodePath.join(tempDir, "daemon.sock");
+        const fixture01Raw = NodeFS.readFileSync(
+          NodeURL.fileURLToPath(
+            new URL("./__fixtures__/01_handshake_and_turn_streaming.jsonl", import.meta.url),
+          ),
+          "utf8",
+        );
+        const snapshotEvent = fixture01Raw
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { dir: string; frame: Record<string, unknown> })
+          .find((entry) => entry.dir === "s2c" && entry.frame.event === "snapshot")!.frame;
+
+        let submitCount = 0;
+        let rev = 1;
+        yield* Effect.acquireRelease(
+          Effect.callback<NodeNet.Server>((resume) => {
+            const srv = NodeNet.createServer((socket) => {
+              let buffer = "";
+              socket.on("data", (chunk) => {
+                buffer += chunk.toString("utf8");
+                const parts = buffer.split("\n");
+                buffer = parts.pop() ?? "";
+                for (const raw of parts) {
+                  if (!raw.trim()) continue;
+                  const req = JSON.parse(raw) as Record<string, unknown>;
+                  const cmd = String(req.command ?? "");
+                  const params = (req.params ?? {}) as Record<string, unknown>;
+                  if (cmd === "daemon_attach") {
+                    socket.write(
+                      JSON.stringify({
+                        id: req.id,
+                        type: "response",
+                        command: "daemon_attach",
+                        success: true,
+                        data: {
+                          key: String(params.key),
+                          session_id: "sid_coalesced",
+                          session_locator: "",
+                          cwd: tempDir,
+                          model: "anth/claude-golden",
+                          reused: false,
+                          pike_version: "0.1.0",
+                          protocol_version: 1,
+                          capabilities: ["host_protocol_v1", "live_tool_call_delta"],
+                          history_projection: "metadata_only",
+                        },
+                      }) +
+                        "\n" +
+                        JSON.stringify(snapshotEvent) +
+                        "\n",
+                    );
+                  } else if (cmd === "submit_prompt") {
+                    submitCount += 1;
+                    if (submitCount === 1) {
+                      // Fail the first submit_prompt to verify rollback clears activeTurn cleanly.
+                      socket.write(
+                        JSON.stringify({
+                          id: req.id,
+                          type: "response",
+                          command: "submit_prompt",
+                          success: false,
+                          error_code: "busy",
+                          error: "transient busy",
+                        }) + "\n",
+                      );
+                    } else {
+                      // Send response + early text delta in the exact same TCP/Unix chunk (before steer arrives).
+                      const burst = [
+                        {
+                          id: req.id,
+                          type: "response",
+                          command: "submit_prompt",
+                          success: true,
+                          data: { queued: false, turn_id: "turn_race_1" },
+                        },
+                        {
+                          type: "event",
+                          event: "patch",
+                          revision: rev++,
+                          patch: {
+                            kind: "prompt_admitted",
+                            prompt: "coalesced turn",
+                            synthetic: false,
+                            turn_id: "turn_race_1",
+                          },
+                        },
+                        {
+                          type: "event",
+                          event: "patch",
+                          revision: rev++,
+                          patch: {
+                            kind: "assistant_text_delta",
+                            text: "early chunk before rpc wake",
+                          },
+                        },
+                      ];
+                      socket.write(burst.map((frame) => JSON.stringify(frame)).join("\n") + "\n");
+                    }
+                  } else if (cmd === "steer_prompt") {
+                    // Send steer response + user_prompt record + run_finished in one coalesced write.
+                    const burst = [
+                      {
+                        id: req.id,
+                        type: "response",
+                        command: "steer_prompt",
+                        success: true,
+                        data: { queued: true, mode: "steer" },
+                      },
+                      {
+                        type: "event",
+                        event: "patch",
+                        revision: rev++,
+                        patch: {
+                          kind: "record_appended",
+                          record_id: "rec_steer_1",
+                          parent_id: "rec_turn_1",
+                          timestamp: "2026-12-09T12:00:05Z",
+                          turn_id: "turn_race_steer",
+                          record: {
+                            type: "user_prompt",
+                            id: "rec_steer_1",
+                            text: "steer right now",
+                            turn_id: "turn_race_steer",
+                            timestamp: "2026-12-09T12:00:05Z",
+                          },
+                        },
+                      },
+                      {
+                        type: "event",
+                        event: "patch",
+                        revision: rev++,
+                        patch: {
+                          kind: "assistant_text_delta",
+                          text: " steered answer",
+                        },
+                      },
+                      {
+                        type: "event",
+                        event: "patch",
+                        revision: rev++,
+                        patch: {
+                          kind: "run_finished",
+                          outcome: "completed",
+                          finish_reason: "stop",
+                          turn_id: "turn_race_steer",
+                          prompt_dropped: false,
+                        },
+                      },
+                    ];
+                    socket.write(burst.map((frame) => JSON.stringify(frame)).join("\n") + "\n");
+                  }
+                }
+              });
+            });
+            srv.listen(socketPath, () => resume(Effect.succeed(srv)));
+          }),
+          (srv) =>
+            Effect.callback<void>((resume) => {
+              srv.close(() => resume(Effect.void));
+            }),
+        );
+
+        const adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
+        });
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "anth/claude-golden",
+        };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: tempDir,
+        });
+        const session = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: selection,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* Stream.runForEach(session.events, (event) => Queue.offer(eventQueue, event)).pipe(
+          Effect.forkScoped,
+        );
+        const providerThread = yield* session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy,
+          providerSessionId: SESSION_ID,
+        });
+        const appThread = makeAppThread(tempDir, selection);
+
+        // First submit_prompt fails -> must roll back activeTurn cleanly.
+        const firstExit = yield* Effect.exit(
+          session.startTurn(
+            makeTurnInput({
+              appThread,
+              providerThread,
+              runOrdinal: 1,
+              prompt: "will fail",
+              modelSelection: selection,
+              cwd: tempDir,
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(firstExit));
+
+        // Second submit_prompt succeeds with coalesced early assistant_text_delta.
+        const turn2Input = makeTurnInput({
+          appThread,
+          providerThread,
+          runOrdinal: 2,
+          prompt: "coalesced turn",
+          modelSelection: selection,
+          cwd: tempDir,
+        });
+        yield* session.startTurn(turn2Input);
+        // Wait for the coalesced early text delta before steering.
+        const seenBeforeSteer: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        while (true) {
+          const ev = yield* Queue.take(eventQueue);
+          seenBeforeSteer.push(ev);
+          if (
+            ev.type === "turn_item.updated" &&
+            ev.turnItem.type === "assistant_message" &&
+            ev.turnItem.text.includes("early chunk before rpc wake")
+          ) {
+            break;
+          }
+        }
+        assert.isTrue(
+          seenBeforeSteer.some(
+            (ev) =>
+              ev.type === "turn_item.updated" &&
+              ev.turnItem.type === "assistant_message" &&
+              ev.turnItem.text.includes("early chunk before rpc wake"),
+          ),
+        );
+        const turn2StartedEvent = seenBeforeSteer.find((ev) => ev.type === "provider_turn.updated");
+        assert.isDefined(turn2StartedEvent);
+        const turn2ProviderTurnId =
+          turn2StartedEvent?.type === "provider_turn.updated"
+            ? turn2StartedEvent.providerTurn.id
+            : undefined;
+        assert.isDefined(turn2ProviderTurnId);
+
+        // Steer with coalesced record_appended + run_finished in the same chunk as steer_prompt response.
+        yield* session.steerTurn({
+          threadId: THREAD_ID,
+          runId: turn2Input.runId,
+          providerThread,
+          providerTurnId: turn2ProviderTurnId!,
+          message: {
+            messageId: MessageId.make("msg-steer-race-1"),
+            text: "steer right now",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        });
+
+        const rest = yield* collectUntilTerminal(eventQueue);
+        assert.isTrue(
+          rest.some(
+            (ev) =>
+              ev.type === "turn_item.updated" &&
+              ev.turnItem.type === "assistant_message" &&
+              ev.turnItem.text.includes("steered answer"),
+          ),
+        );
+        assert.isTrue(rest.some((ev) => ev.type === "turn.terminal" && ev.status === "completed"));
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "planSelectionTransition normalizes implicit codemode and scopes post-genesis rejection per thread (including cold threads)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-codemode-plan-" });
+        const socketPath = NodePath.join(tempDir, "daemon.sock");
+        const fixture01Raw = NodeFS.readFileSync(
+          NodeURL.fileURLToPath(
+            new URL("./__fixtures__/01_handshake_and_turn_streaming.jsonl", import.meta.url),
+          ),
+          "utf8",
+        );
+        const baseSnapshot = fixture01Raw
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { dir: string; frame: Record<string, unknown> })
+          .find((entry) => entry.dir === "s2c" && entry.frame.event === "snapshot")!.frame;
+
+        yield* Effect.acquireRelease(
+          Effect.callback<NodeNet.Server>((resume) => {
+            const srv = NodeNet.createServer((socket) => {
+              let buffer = "";
+              socket.on("data", (chunk) => {
+                buffer += chunk.toString("utf8");
+                const parts = buffer.split("\n");
+                buffer = parts.pop() ?? "";
+                for (const raw of parts) {
+                  if (!raw.trim()) continue;
+                  const req = JSON.parse(raw) as Record<string, unknown>;
+                  const cmd = String(req.command ?? "");
+                  const params = (req.params ?? {}) as Record<string, unknown>;
+                  if (cmd === "daemon_attach") {
+                    const key = String(params.key ?? "");
+                    const isThreadA = key.includes("thread-a");
+                    const snap = {
+                      ...baseSnapshot,
+                      snapshot: {
+                        ...(baseSnapshot.snapshot as Record<string, unknown>),
+                        has_committed_genesis: isThreadA,
+                      },
+                    };
+                    socket.write(
+                      JSON.stringify({
+                        id: req.id,
+                        type: "response",
+                        command: "daemon_attach",
+                        success: true,
+                        data: {
+                          key,
+                          session_id: isThreadA ? "sid_a" : "sid_b",
+                          session_locator: "",
+                          cwd: tempDir,
+                          model: "anth/claude-golden",
+                          reused: false,
+                          pike_version: "0.1.0",
+                          protocol_version: 1,
+                          capabilities: ["host_protocol_v1"],
+                          history_projection: "metadata_only",
+                        },
+                      }) +
+                        "\n" +
+                        JSON.stringify(snap) +
+                        "\n",
+                    );
+                  }
+                }
+              });
+            });
+            srv.listen(socketPath, () => resume(Effect.succeed(srv)));
+          }),
+          (srv) =>
+            Effect.callback<void>((resume) => {
+              srv.close(() => resume(Effect.void));
+            }),
+        );
+
+        const adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({
+            enabled: true,
+            daemonSocketPath: socketPath,
+            defaultCodemode: "off",
+          }),
+          environment: {},
+        });
+        const caps = yield* adapter.getCapabilities();
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: tempDir,
+        });
+        const threadA = ThreadId.make("thread-a");
+        const threadB = ThreadId.make("thread-b");
+        const selImplicit: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "anth/claude-golden",
+        };
+        const selOff: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "anth/claude-golden",
+          options: [{ id: "codemode", value: "off" }],
+        };
+        const selOn: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "anth/claude-golden",
+          options: [{ id: "codemode", value: "on" }],
+        };
+
+        // 1. Implicit undefined vs explicit "off" (matching defaultCodemode="off") is NOT a codemode change.
+        const normalizedPlan = yield* adapter.planSelectionTransition({
+          threadId: threadA,
+          current: selImplicit,
+          target: selOff,
+          sessionCapabilities: caps,
+        });
+        assert.deepStrictEqual(normalizedPlan, { type: "apply_on_next_turn" });
+
+        // 2. Open Thread A (has_committed_genesis=true) and Thread B (has_committed_genesis=false).
+        const scopeA = yield* Scope.make();
+        yield* adapter
+          .openSession({
+            threadId: threadA,
+            providerSessionId: ProviderSessionId.make("ps-thread-a"),
+            modelSelection: selOff,
+            runtimePolicy,
+          })
+          .pipe(Scope.provide(scopeA));
+        yield* adapter.openSession({
+          threadId: threadB,
+          providerSessionId: ProviderSessionId.make("ps-thread-b"),
+          modelSelection: selOff,
+          runtimePolicy,
+        });
+
+        // Thread A rejects codemode change; Thread B still allows pre-genesis restart_session!
+        const planA = yield* adapter.planSelectionTransition({
+          threadId: threadA,
+          current: selOff,
+          target: selOn,
+          sessionCapabilities: caps,
+        });
+        assert.strictEqual(planA.type, "reject");
+        const planB = yield* adapter.planSelectionTransition({
+          threadId: threadB,
+          current: selOff,
+          target: selOn,
+          sessionCapabilities: caps,
+        });
+        assert.deepStrictEqual(planB, { type: "restart_session" });
+
+        // 3. After closing Thread A's live session (cold/unloaded), Thread A STILL rejects codemode change.
+        yield* Scope.close(scopeA, Exit.void);
+        const planACold = yield* adapter.planSelectionTransition({
+          threadId: threadA,
+          current: selOff,
+          target: selOn,
+          sessionCapabilities: caps,
+        });
+        assert.strictEqual(planACold.type, "reject");
+
+        // 4. Cold adapter with no live sessions still rejects when caller passes hasPriorTurns: true.
+        const freshAdapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
+        });
+        const planPriorTurns = yield* freshAdapter.planSelectionTransition({
+          threadId: ThreadId.make("thread-cold-resumed"),
+          hasPriorTurns: true,
+          current: selOff,
+          target: selOn,
+          sessionCapabilities: caps,
+        });
+        assert.strictEqual(planPriorTurns.type, "reject");
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "does not silently stick to a failed deferred model switch and retries before the next turn",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-deferred-switch-" });
+        const socketPath = NodePath.join(tempDir, "daemon.sock");
+        const fixture01Raw = NodeFS.readFileSync(
+          NodeURL.fileURLToPath(
+            new URL("./__fixtures__/01_handshake_and_turn_streaming.jsonl", import.meta.url),
+          ),
+          "utf8",
+        );
+        const snapshotEvent = fixture01Raw
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { dir: string; frame: Record<string, unknown> })
+          .find((entry) => entry.dir === "s2c" && entry.frame.event === "snapshot")!.frame;
+
+        let switchAttempts = 0;
+        let finishTurn1: (() => void) | null = null;
+        let rev = 1;
+        const turn1Started = yield* Deferred.make<void>();
+        const firstSwitchRejected = yield* Deferred.make<void>();
+
+        yield* Effect.acquireRelease(
+          Effect.callback<NodeNet.Server>((resume) => {
+            const srv = NodeNet.createServer((socket) => {
+              let buffer = "";
+              socket.on("data", (chunk) => {
+                buffer += chunk.toString("utf8");
+                const parts = buffer.split("\n");
+                buffer = parts.pop() ?? "";
+                for (const raw of parts) {
+                  if (!raw.trim()) continue;
+                  const req = JSON.parse(raw) as Record<string, unknown>;
+                  const cmd = String(req.command ?? "");
+                  const params = (req.params ?? {}) as Record<string, unknown>;
+                  if (cmd === "daemon_attach") {
+                    socket.write(
+                      JSON.stringify({
+                        id: req.id,
+                        type: "response",
+                        command: "daemon_attach",
+                        success: true,
+                        data: {
+                          key: String(params.key),
+                          session_id: "sid_switch_retry",
+                          session_locator: "",
+                          cwd: tempDir,
+                          model: "anth/claude-sonnet-4",
+                          reused: false,
+                          pike_version: "0.1.0",
+                          protocol_version: 1,
+                          capabilities: ["host_protocol_v1"],
+                          history_projection: "metadata_only",
+                        },
+                      }) +
+                        "\n" +
+                        JSON.stringify(snapshotEvent) +
+                        "\n",
+                    );
+                  } else if (cmd === "submit_prompt") {
+                    const turnId = `turn_sw_${rev}`;
+                    socket.write(
+                      JSON.stringify({
+                        id: req.id,
+                        type: "response",
+                        command: "submit_prompt",
+                        success: true,
+                        data: { queued: false, turn_id: turnId },
+                      }) +
+                        "\n" +
+                        JSON.stringify({
+                          type: "event",
+                          event: "patch",
+                          revision: rev++,
+                          patch: {
+                            kind: "prompt_admitted",
+                            prompt: String(params.prompt ?? ""),
+                            synthetic: false,
+                            turn_id: turnId,
+                          },
+                        }) +
+                        "\n",
+                    );
+                    if (finishTurn1 === null) {
+                      finishTurn1 = () => {
+                        socket.write(
+                          JSON.stringify({
+                            type: "event",
+                            event: "patch",
+                            revision: rev++,
+                            patch: {
+                              kind: "run_finished",
+                              outcome: "completed",
+                              finish_reason: "stop",
+                              turn_id: turnId,
+                              prompt_dropped: false,
+                            },
+                          }) + "\n",
+                        );
+                      };
+                      Deferred.doneUnsafe(turn1Started, Exit.void);
+                    } else {
+                      socket.write(
+                        JSON.stringify({
+                          type: "event",
+                          event: "patch",
+                          revision: rev++,
+                          patch: {
+                            kind: "run_finished",
+                            outcome: "completed",
+                            finish_reason: "stop",
+                            turn_id: turnId,
+                            prompt_dropped: false,
+                          },
+                        }) + "\n",
+                      );
+                    }
+                  } else if (cmd === "switch_model") {
+                    switchAttempts += 1;
+                    if (switchAttempts <= 2) {
+                      // Fail both the background post-turn attempt (1) and the first turn-2 retry (2).
+                      socket.write(
+                        JSON.stringify({
+                          id: req.id,
+                          type: "response",
+                          command: "switch_model",
+                          success: false,
+                          error_code: "not_found",
+                          error: "model temporarily unavailable",
+                        }) + "\n",
+                      );
+                      if (switchAttempts === 1) {
+                        Deferred.doneUnsafe(firstSwitchRejected, Exit.void);
+                      }
+                    } else {
+                      // Attempt 3 succeeds!
+                      socket.write(
+                        JSON.stringify({
+                          id: req.id,
+                          type: "response",
+                          command: "switch_model",
+                          success: true,
+                          data: {
+                            provider: "anth",
+                            model: "claude-opus-4",
+                            thinking_level: "off",
+                          },
+                        }) + "\n",
+                      );
+                    }
+                  }
+                }
+              });
+            });
+            srv.listen(socketPath, () => resume(Effect.succeed(srv)));
+          }),
+          (srv) =>
+            Effect.callback<void>((resume) => {
+              srv.close(() => resume(Effect.void));
+            }),
+        );
+
+        const adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
+        });
+        const selA: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "anth/claude-sonnet-4",
+        };
+        const selB: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "anth/claude-opus-4",
+        };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: tempDir,
+        });
+        const session = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: selA,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* Stream.runForEach(session.events, (event) => Queue.offer(eventQueue, event)).pipe(
+          Effect.forkScoped,
+        );
+        const providerThread = yield* session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selA,
+          runtimePolicy,
+          providerSessionId: SESSION_ID,
+        });
+        const appThread = makeAppThread(tempDir, selA);
+
+        // Start turn 1 on model A
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 1,
+            prompt: "turn 1",
+            modelSelection: selA,
+            cwd: tempDir,
+          }),
+        );
+        yield* Deferred.await(turn1Started);
+
+        // Request switch to model B while turn 1 is active -> deferred until turn 1 finishes.
+        assert.isDefined(session.applyModelSelection);
+        yield* session.applyModelSelection!({ providerThread, modelSelection: selB });
+        assert.strictEqual(switchAttempts, 0);
+
+        // Complete turn 1 -> background deferred switch fires (attempt 1) and is rejected by server.
+        finishTurn1!();
+        yield* collectUntilTerminal(eventQueue);
+        yield* Deferred.await(firstSwitchRejected);
+        assert.strictEqual(switchAttempts, 1);
+
+        // Starting turn 2 with model B must retry switch_model (attempt 2 -> fails and surfaces ProviderAdapterTurnStartError instead of silently sticking).
+        const turn2FailExit = yield* Effect.exit(
+          session.startTurn(
+            makeTurnInput({
+              appThread,
+              providerThread,
+              runOrdinal: 2,
+              prompt: "turn 2 retry fails",
+              modelSelection: selB,
+              cwd: tempDir,
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(turn2FailExit));
+        assert.strictEqual(switchAttempts, 2);
+
+        // Retrying turn 2 again -> attempt 3 succeeds and turn 2 completes cleanly!
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 3,
+            prompt: "turn 2 retry succeeds",
+            modelSelection: selB,
+            cwd: tempDir,
+          }),
+        );
+        const turn2Events = yield* collectUntilTerminal(eventQueue);
+        assert.isTrue(
+          turn2Events.some((ev) => ev.type === "turn.terminal" && ev.status === "completed"),
+        );
+        assert.strictEqual(switchAttempts, 3);
       }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 });

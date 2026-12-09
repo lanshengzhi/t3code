@@ -1,3 +1,4 @@
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
 
@@ -5,6 +6,8 @@ export interface ProviderSelectionTransitionInput {
   readonly current: ModelSelection;
   readonly target: ModelSelection;
   readonly sessionCapabilities: OrchestrationV2ProviderCapabilities;
+  readonly threadId?: ThreadId;
+  readonly hasPriorTurns?: boolean;
 }
 
 export type ProviderSelectionTransitionPlan =

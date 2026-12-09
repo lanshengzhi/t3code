@@ -186,14 +186,16 @@ export const checkPikeProviderStatus = Effect.fn("PikeStatus.checkProviderStatus
 
   const probe = probeExit.value;
   const version = nonEmptyTrimmed(probe.pike_version) ?? null;
+  const compatibilityAdvisory =
+    version !== null ? yield* compatibility(PIKE_DRIVER_KIND, version) : undefined;
 
   if (probe.protocol_version !== PIKE_SUPPORTED_PROTOCOL_VERSION) {
     const message = `Pike ${version ?? "binary"} reported unsupported host protocol version ${probe.protocol_version} (expected ${PIKE_SUPPORTED_PROTOCOL_VERSION}). Update Pike or T3 Code.`;
     const advisory: ServerProviderCompatibilityAdvisory = {
       status: "broken",
       message,
-      recommendedVersion: null,
-      recommendedRange: ">=0.1.0",
+      recommendedVersion: compatibilityAdvisory?.recommendedVersion ?? null,
+      recommendedRange: compatibilityAdvisory?.recommendedRange ?? null,
     };
     return {
       probe,
@@ -217,8 +219,6 @@ export const checkPikeProviderStatus = Effect.fn("PikeStatus.checkProviderStatus
     };
   }
 
-  const compatibilityAdvisory =
-    version !== null ? yield* compatibility(PIKE_DRIVER_KIND, version) : undefined;
   if (compatibilityAdvisory?.status === "broken" && version !== null) {
     const detail =
       brokenVersionDetail({

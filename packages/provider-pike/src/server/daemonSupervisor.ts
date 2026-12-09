@@ -2,7 +2,6 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
-import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import type { ProviderInstanceId } from "@t3tools/contracts";
@@ -23,6 +22,7 @@ import {
   type PikeHostProtocolClient,
   type PikeHostProtocolError,
 } from "./hostProtocolClient.ts";
+import { sendPikeUnixControlRpc } from "./unixRpc.ts";
 
 const MAX_UNIX_SOCKET_PATH_BYTES = 96;
 const DEFAULT_MAX_SESSIONS = 32;
@@ -31,11 +31,6 @@ const DEFAULT_STARTUP_TIMEOUT_MS = 10_000;
 const DEFAULT_RPC_TIMEOUT_MS = 5_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_000;
 const PING_POLL_INTERVAL_MS = 25;
-
-const decodeJsonLine = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
-const encodeJsonLine = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-
-let nextControlRpcSeq = 0;
 
 export class PikeDaemonSupervisorError extends Schema.TaggedError<
   PikeDaemonSupervisorError,
@@ -74,7 +69,6 @@ interface ManagedDaemonState {
   readonly child: NodeChildProcess.ChildProcess;
   readonly socketPath: string;
   readonly socketDir: string;
-  readonly stderrTail: Array<string>;
 }
 
 function endChildStdinQuietly(child: NodeChildProcess.ChildProcess): void {
@@ -119,101 +113,18 @@ function sendControlRpc(input: {
   readonly params?: Readonly<Record<string, unknown>>;
   readonly timeoutMs: number;
 }): Effect.Effect<Record<string, unknown>, PikeDaemonSupervisorError> {
-  return Effect.callback<Record<string, unknown>, PikeDaemonSupervisorError>((resume) => {
-    let settled = false;
-    let buffer = "";
-    const socket = NodeNet.createConnection({ path: input.socketPath });
-    nextControlRpcSeq += 1;
-    const id = `t3-ctrl-${nextControlRpcSeq}`;
-
-    const finish = (effect: Effect.Effect<Record<string, unknown>, PikeDaemonSupervisorError>) => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resume(effect);
-    };
-
-    socket.on("connect", () => {
-      const frame =
-        input.params !== undefined
-          ? { type: "request", id, command: input.command, params: input.params }
-          : { type: "request", id, command: input.command };
-      socket.write(`${encodeJsonLine(frame)}\n`);
-    });
-
-    socket.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString("utf8");
-      const nl = buffer.indexOf("\n");
-      if (nl === -1) return;
-      const line = buffer.slice(0, nl).trim();
-      if (line.length === 0) return;
-      try {
-        const parsed = decodeJsonLine(line);
-        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-          finish(
-            Effect.fail(
-              new PikeDaemonSupervisorError({
-                operation: input.command,
-                detail: "Pike daemon returned non-object JSON response.",
-              }),
-            ),
-          );
-          return;
-        }
-        finish(Effect.succeed(parsed as Record<string, unknown>));
-      } catch (cause) {
-        finish(
-          Effect.fail(
-            new PikeDaemonSupervisorError({
-              operation: input.command,
-              detail: "Pike daemon returned invalid JSON.",
-              cause,
-            }),
-          ),
-        );
-      }
-    });
-
-    socket.on("error", (cause: Error) => {
-      finish(
-        Effect.fail(
-          new PikeDaemonSupervisorError({
-            operation: input.command,
-            detail: `Could not connect to Pike daemon socket '${input.socketPath}': ${cause.message}`,
-            cause,
-          }),
-        ),
-      );
-    });
-
-    socket.on("close", () => {
-      finish(
-        Effect.fail(
-          new PikeDaemonSupervisorError({
-            operation: input.command,
-            detail: `Pike daemon socket '${input.socketPath}' closed before responding.`,
-          }),
-        ),
-      );
-    });
-
-    return Effect.sync(() => {
-      if (!settled) {
-        settled = true;
-        socket.destroy();
-      }
-    });
+  return sendPikeUnixControlRpc({
+    ...input,
+    idPrefix: "t3-ctrl",
   }).pipe(
-    Effect.timeoutOrElse({
-      duration: input.timeoutMs,
-      orElse: () =>
-        Effect.fail(
-          new PikeDaemonSupervisorError({
-            operation: input.command,
-            detail: `Timed out waiting for Pike daemon response at '${input.socketPath}' after ${input.timeoutMs} ms.`,
-          }),
-        ),
-    }),
+    Effect.mapError(
+      (cause) =>
+        new PikeDaemonSupervisorError({
+          operation: input.command,
+          detail: `Control RPC failed (${cause.reason}).`,
+          cause,
+        }),
+    ),
   );
 }
 
@@ -229,8 +140,7 @@ const pingSocket = Effect.fn("PikeDaemonSupervisor.pingSocket")(function* (
   if (frame["success"] !== true) {
     return yield* new PikeDaemonSupervisorError({
       operation: "daemon_ping",
-      detail:
-        typeof frame["error"] === "string" ? frame["error"] : "Pike daemon_ping returned error.",
+      detail: "Pike daemon_ping returned an error response.",
     });
   }
   const ping = yield* Effect.try({
@@ -238,7 +148,7 @@ const pingSocket = Effect.fn("PikeDaemonSupervisor.pingSocket")(function* (
     catch: (cause) =>
       new PikeDaemonSupervisorError({
         operation: "daemon_ping",
-        detail: `Invalid daemon_ping payload: ${cause instanceof Error ? cause.message : String(cause)}`,
+        detail: "Invalid daemon_ping payload.",
         cause,
       }),
   });
@@ -395,7 +305,7 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
       catch: (cause) =>
         new PikeDaemonSupervisorError({
           operation: "start",
-          detail: `Failed to prepare private socket directory '${socketDir}': ${cause instanceof Error ? cause.message : String(cause)}`,
+          detail: "Failed to prepare private socket directory.",
           cause,
         }),
     });
@@ -423,13 +333,12 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
         (cause) =>
           new PikeDaemonSupervisorError({
             operation: "start",
-            detail: `Failed to resolve Pike binary '${binaryPath}': ${String(cause)}`,
+            detail: "Failed to resolve Pike binary.",
             cause,
           }),
       ),
     );
 
-    const stderrTail: Array<string> = [];
     const child = yield* Effect.try({
       try: () =>
         NodeChildProcess.spawn(resolved.command, resolved.args, {
@@ -440,7 +349,7 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
       catch: (cause) =>
         new PikeDaemonSupervisorError({
           operation: "start",
-          detail: `Failed to spawn '${binaryPath}': ${cause instanceof Error ? cause.message : String(cause)}`,
+          detail: "Failed to spawn Pike Resident Daemon.",
           cause,
         }),
     });
@@ -450,18 +359,12 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
       spawnError = err;
     });
     child.stdout?.resume();
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderrTail.push(chunk.toString("utf8"));
-      if (stderrTail.length > 32) {
-        stderrTail.shift();
-      }
-    });
+    child.stderr?.resume();
 
     const state: ManagedDaemonState = {
       child,
       socketPath,
       socketDir,
-      stderrTail,
     };
 
     child.once("exit", () => {
@@ -481,19 +384,15 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
         cleanupPrivateSocket(socketDir, socketPath);
         return yield* new PikeDaemonSupervisorError({
           operation: "start",
-          detail: `Failed to start Pike Resident Daemon '${binaryPath}': ${spawnError.message}`,
+          detail: "Failed to start Pike Resident Daemon.",
           cause: spawnError,
         });
       }
       if (child.exitCode !== null || child.signalCode !== null) {
-        const stderr = stderrTail.join("").trim();
         cleanupPrivateSocket(socketDir, socketPath);
         return yield* new PikeDaemonSupervisorError({
           operation: "start",
-          detail:
-            stderr.length > 0
-              ? `Pike Resident Daemon exited during startup (code=${child.exitCode}, signal=${child.signalCode}): ${stderr}`
-              : `Pike Resident Daemon exited during startup (code=${child.exitCode}, signal=${child.signalCode}).`,
+          detail: `Pike Resident Daemon exited during startup (code=${child.exitCode}, signal=${child.signalCode}).`,
         });
       }
 
@@ -516,14 +415,11 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
 
     if (!ready) {
       killChildQuietly(child, "SIGTERM");
-      const stderr = stderrTail.join("").trim();
       cleanupPrivateSocket(socketDir, socketPath);
       return yield* new PikeDaemonSupervisorError({
         operation: "start",
-        detail:
-          stderr.length > 0
-            ? `Timed out waiting for Pike Resident Daemon at '${socketPath}': ${stderr}`
-            : `Timed out waiting for Pike Resident Daemon at '${socketPath}'${lastError ? ` (${lastError.detail})` : ""}.`,
+        detail: "Timed out waiting for Pike Resident Daemon readiness.",
+        ...(lastError !== undefined ? { cause: lastError } : {}),
       });
     }
 
@@ -568,7 +464,7 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
         }
         return yield* new PikeDaemonSupervisorError({
           operation: "daemon_close_session",
-          detail: message || `Failed to close Pike session '${key}'.`,
+          detail: `Failed to close Pike session '${key}'.`,
         });
       }
     }),

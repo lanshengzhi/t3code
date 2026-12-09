@@ -8,9 +8,18 @@ import {
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Schema from "effect/Schema";
 
+import type { PikeProjectTrustPolicySetting } from "../settings.ts";
 import type { PikeExecutionPolicySpecWire, PikeReadResourcesWire } from "./hostProtocolSchema.ts";
 
 export const PIKE_T3_MCP_SERVER_NAME = "t3-code";
+
+export function resolveProjectTrustOverride(
+  policy: PikeProjectTrustPolicySetting,
+): boolean | undefined {
+  if (policy === "always") return true;
+  if (policy === "never") return false;
+  return undefined;
+}
 
 const decodeJsonUnknown = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -255,7 +264,7 @@ export function buildToolApprovalHostResult(
   }
 }
 
-function tryParseJsonObject(raw: string | undefined): Record<string, unknown> | undefined {
+export function tryParseJsonObject(raw: string | undefined): Record<string, unknown> | undefined {
   if (!raw || raw.trim().length === 0) return undefined;
   try {
     const parsed = decodeJsonUnknown(raw);
