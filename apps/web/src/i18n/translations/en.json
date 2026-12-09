@@ -22744,5 +22744,20 @@
   "b04d07a7e53f477b": "The OpenRouter model that transcribes your dictation.",
   "e7099a2abf7a2773": "tts text to speech speak read aloud Grok OpenRouter ElevenLabs voice playback",
   "9cbfb8fc9be6b579": ["Watching pull requests ", ["references"]],
-  "8aa9ad39cfb09049": "Relay is limiting agent activity updates from this environment."
+  "8aa9ad39cfb09049": "Relay is limiting agent activity updates from this environment.",
+  "f8ec30ecf3256b1f": "Daemon socket path",
+  "62953dd321a7b5ce": "Prompt cache scope",
+  "18224819c56b7c29": "Default codemode",
+  "64fba7c6c1a7778f": "Project trust policy",
+  "3071e2611b7fe314": "Path to the Pike coding agent binary.",
+  "924086fc8cc7aeb4": "Leave blank to let T3 Code manage a private Pike daemon.",
+  "a4f80a889b945614": "Controls Pike's prompt cache routing scope. Use Pike config to inherit config.json.",
+  "188f1cf8143e5afa": "Default script execution mode for new Pike threads.",
+  "07dd2c42d2f3abc9": "How T3 Code applies project-local .pike/ configuration without editing trust.json.",
+  "a0df5c9d95514657": "Use Pike config",
+  "b447d6cc43e835b5": "On",
+  "e86c6be419f326bf": "Only",
+  "7717c1c41b70bd3b": "Respect Pike trust",
+  "3d06fd62b7f0770c": "Always trust",
+  "a5e1e0a0485fd462": "Never trust"
 }

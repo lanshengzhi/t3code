@@ -22,6 +22,7 @@ import { kiroClient } from "@t3tools/provider-kiro/client";
 import { museClient } from "@t3tools/provider-muse/client";
 import { openCodeClient } from "@t3tools/provider-opencode/client";
 import { piClient } from "@t3tools/provider-pi/client";
+import { pikeClient } from "@t3tools/provider-pike/client";
 import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
 
 interface KnownDriver {
@@ -48,6 +49,7 @@ const PACKAGED_CLIENTS: ReadonlyArray<ProviderClientDefinition> = [
   museClient,
   openCodeClient,
   piClient,
+  pikeClient,
   acpRegistryClient,
 ];
 
@@ -63,6 +65,7 @@ const PIN_BYPASS_FIELDS: ReadonlyMap<
 > = new Map<ProviderDriverKind, Readonly<Record<string, unknown>>>([
   [ProviderDriverKind.make("codex"), { setupMode: "existing" }],
   [ProviderDriverKind.make("opencode"), { serverUrl: "" }],
+  [ProviderDriverKind.make("pike"), { daemonSocketPath: "" }],
 ]);
 
 /** Drivers this build knows, by the names users see; a policy naming any other is refused. */
@@ -95,6 +98,7 @@ const LAUNCH_CONFIG_FIELDS = [
   "commandPath",
   "commandArgs",
   "serverUrl",
+  "daemonSocketPath",
 ] as const;
 
 export type ProviderWriteVerdict =

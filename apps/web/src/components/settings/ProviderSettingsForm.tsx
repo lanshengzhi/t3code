@@ -120,6 +120,10 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Authentication method", msg("Authentication method")],
   ["Server URL", msg("Server URL")],
   ["Server password", msg("Server password")],
+  ["Daemon socket path", msg("Daemon socket path")],
+  ["Prompt cache scope", msg("Prompt cache scope")],
+  ["Default codemode", msg("Default codemode")],
+  ["Project trust policy", msg("Project trust policy")],
   ["Access token", msg("Access token")],
   ["Atlassian account email", msg("Atlassian account email")],
   ["API token", msg("API token")],
@@ -219,6 +223,23 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
     "Additional CLI arguments passed to pi --mode rpc on session start.",
     msg("Additional CLI arguments passed to pi --mode rpc on session start."),
   ],
+  ["Path to the Pike coding agent binary.", msg("Path to the Pike coding agent binary.")],
+  [
+    "Leave blank to let T3 Code manage a private Pike daemon.",
+    msg("Leave blank to let T3 Code manage a private Pike daemon."),
+  ],
+  [
+    "Controls Pike's prompt cache routing scope. Use Pike config to inherit config.json.",
+    msg("Controls Pike's prompt cache routing scope. Use Pike config to inherit config.json."),
+  ],
+  [
+    "Default script execution mode for new Pike threads.",
+    msg("Default script execution mode for new Pike threads."),
+  ],
+  [
+    "How T3 Code applies project-local .pike/ configuration without editing trust.json.",
+    msg("How T3 Code applies project-local .pike/ configuration without editing trust.json."),
+  ],
   [
     "Scoped to one repository, project, or workspace. Create it in that item's Bitbucket settings.",
     msg(
@@ -253,6 +274,15 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Google account", msg("Google account")],
   ["Gemini API key", msg("Gemini API key")],
   ["Local command", msg("Local command")],
+  ["Use Pike config", msg("Use Pike config")],
+  ["Prefix", msg("Prefix")],
+  ["Session", msg("Session")],
+  ["Off", msg("Off")],
+  ["On", msg("On")],
+  ["Only", msg("Only")],
+  ["Respect Pike trust", msg("Respect Pike trust")],
+  ["Always trust", msg("Always trust")],
+  ["Never trust", msg("Never trust")],
 ]);
 
 function packageFieldText(text: string, resolve: MessageResolver): string {
