@@ -18,7 +18,9 @@
   },
   "scripts": {
     "typecheck": "effect-tsgo tsrs --noEmit",
-    "test": "vp test run --config ../../vite.config.ts --dir ."
+    "test": "vp test run --config ../../vite.config.ts --dir .",
+    "fixtures:sync": "node scripts/sync-golden-fixtures.ts",
+    "fixtures:check": "node scripts/sync-golden-fixtures.ts --check"
   },
   "dependencies": {
     "@t3tools/contracts": "workspace:*",

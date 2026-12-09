@@ -1517,4 +1517,196 @@ describe("PikeAdapterV2", () => {
         assert.strictEqual(activeCodemode, "on");
       }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
+
+  it.effect(
+    "accumulates OpenAI-style continuation assistant_tool_call_delta patches that omit id and name by index",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-cont-delta-" });
+        const socketPath = NodePath.join(tempDir, "daemon.sock");
+        const fixture01Raw = NodeFS.readFileSync(
+          NodeURL.fileURLToPath(
+            new URL("./__fixtures__/01_handshake_and_turn_streaming.jsonl", import.meta.url),
+          ),
+          "utf8",
+        );
+        const snapshotEvent = fixture01Raw
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { dir: string; frame: Record<string, unknown> })
+          .find((entry) => entry.dir === "s2c" && entry.frame.event === "snapshot")!.frame;
+
+        yield* Effect.acquireRelease(
+          Effect.callback<NodeNet.Server>((resume) => {
+            const srv = NodeNet.createServer((socket) => {
+              let buffer = "";
+              socket.on("data", (chunk) => {
+                buffer += chunk.toString("utf8");
+                const parts = buffer.split("\n");
+                buffer = parts.pop() ?? "";
+                for (const raw of parts) {
+                  if (!raw.trim()) continue;
+                  const req = JSON.parse(raw) as Record<string, unknown>;
+                  const cmd = String(req.command ?? "");
+                  const params = (req.params ?? {}) as Record<string, unknown>;
+                  if (cmd === "daemon_attach") {
+                    socket.write(
+                      JSON.stringify({
+                        id: req.id,
+                        type: "response",
+                        command: "daemon_attach",
+                        success: true,
+                        data: {
+                          key: String(params.key),
+                          session_id: "sid_cont_delta",
+                          session_locator: "",
+                          cwd: tempDir,
+                          model: "magpie/codex/gpt-6-luna",
+                          reused: false,
+                          pike_version: "0.1.0",
+                          protocol_version: 1,
+                          capabilities: ["host_protocol_v1", "live_tool_call_delta"],
+                          history_projection: "metadata_only",
+                        },
+                      }) + "\n",
+                    );
+                    socket.write(JSON.stringify(snapshotEvent) + "\n");
+                  } else if (cmd === "submit_prompt") {
+                    socket.write(
+                      JSON.stringify({
+                        id: req.id,
+                        type: "response",
+                        command: "submit_prompt",
+                        success: true,
+                        data: { queued: false, turn_id: "turn_cont_1" },
+                      }) + "\n",
+                    );
+                    const frames = [
+                      {
+                        type: "event",
+                        event: "patch",
+                        revision: 1,
+                        patch: {
+                          kind: "prompt_admitted",
+                          prompt: "run echo",
+                          synthetic: false,
+                          turn_id: "turn_cont_1",
+                        },
+                      },
+                      {
+                        type: "event",
+                        event: "patch",
+                        revision: 2,
+                        patch: {
+                          kind: "assistant_tool_call_delta",
+                          index: 0,
+                          id: "call_stream_cont",
+                          name: "bash",
+                          arguments_delta: '{"com',
+                        },
+                      },
+                      {
+                        type: "event",
+                        event: "patch",
+                        revision: 3,
+                        patch: {
+                          kind: "assistant_tool_call_delta",
+                          index: 0,
+                          arguments_delta: 'mand":"echo ok"}',
+                        },
+                      },
+                      {
+                        type: "event",
+                        event: "patch",
+                        revision: 4,
+                        patch: {
+                          kind: "run_finished",
+                          outcome: "completed",
+                          finish_reason: "stop",
+                          turn_id: "turn_cont_1",
+                          prompt_dropped: false,
+                        },
+                      },
+                    ];
+                    for (const frame of frames) {
+                      socket.write(JSON.stringify(frame) + "\n");
+                    }
+                  }
+                }
+              });
+            });
+            srv.listen(socketPath, () => resume(Effect.succeed(srv)));
+          }),
+          (srv) =>
+            Effect.callback<void>((resume) => {
+              srv.close(() => resume(Effect.void));
+            }),
+        );
+
+        const adapter = yield* PikeAdapterV2Driver.create({
+          instanceId: PIKE_INSTANCE_ID,
+          displayName: "Pike",
+          accentColor: undefined,
+          environment: [],
+          enabled: true,
+          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+        });
+
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "magpie/codex/gpt-6-luna",
+        };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: tempDir,
+        });
+        const session = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: selection,
+          runtimePolicy,
+        });
+
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* Stream.runForEach(session.events, (event) => Queue.offer(eventQueue, event)).pipe(
+          Effect.forkScoped,
+        );
+
+        const providerThread = yield* session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy,
+          providerSessionId: SESSION_ID,
+        });
+
+        const appThread = makeAppThread(tempDir, selection);
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 1,
+            prompt: "run echo",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+
+        const collected = yield* collectUntilTerminal(eventQueue);
+        const commandUpdates = collected.filter(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "command_execution",
+        );
+        assert.isAtLeast(commandUpdates.length, 2);
+        assert.isTrue(
+          commandUpdates.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "command_execution" &&
+              event.turnItem.input === "echo ok",
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
 });

@@ -322,4 +322,41 @@ describe("hostProtocolSchema & HostProtocolClient", () => {
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it("decodes continuation assistant_tool_call_delta patches that omit id and name", () => {
+    const first = decodePikeInboundFrame({
+      type: "event",
+      event: "patch",
+      revision: 1,
+      patch: {
+        kind: "assistant_tool_call_delta",
+        index: 0,
+        id: "call_stream_1",
+        name: "bash",
+        arguments_delta: "",
+      },
+    });
+    const continuation = decodePikeInboundFrame({
+      type: "event",
+      event: "patch",
+      revision: 2,
+      patch: {
+        kind: "assistant_tool_call_delta",
+        index: 0,
+        arguments_delta: '{"command":"echo ok"}',
+      },
+    });
+
+    assert.strictEqual(first.type, "event");
+    assert.strictEqual(continuation.type, "event");
+    if (continuation.type === "event" && continuation.event === "patch") {
+      assert.strictEqual(continuation.patch.kind, "assistant_tool_call_delta");
+      if (continuation.patch.kind === "assistant_tool_call_delta") {
+        assert.strictEqual(continuation.patch.index, 0);
+        assert.isUndefined(continuation.patch.id);
+        assert.isUndefined(continuation.patch.name);
+        assert.strictEqual(continuation.patch.arguments_delta, '{"command":"echo ok"}');
+      }
+    }
+  });
 });
