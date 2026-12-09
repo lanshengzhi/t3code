@@ -20,6 +20,7 @@ import chip_provider_kiro from "../../../../mobile/assets/context-chip-icons/pro
 import chip_provider_muse from "../../../../mobile/assets/context-chip-icons/provider-muse.png";
 import chip_provider_opencode from "../../../../mobile/assets/context-chip-icons/provider-opencode.png";
 import chip_provider_pi from "../../../../mobile/assets/context-chip-icons/provider-pi.png";
+import chip_provider_pike from "../../../../mobile/assets/context-chip-icons/provider-pike.png";
 import chip_server from "../../../../mobile/assets/context-chip-icons/server.png";
 import chip_skill from "../../../../mobile/assets/context-chip-icons/skill.png";
 import chip_terminal from "../../../../mobile/assets/context-chip-icons/terminal.png";
@@ -101,6 +102,10 @@ export const chipIcons: Record<string, { readonly image: ImageLoader; readonly a
   "provider-pi": {
     image: chip_provider_pi,
     asset: "nitro_image_d0b453fdfe56ca1ed3a7887944fd91f304d7560f1dda3e338dd472bd0466b831",
+  },
+  "provider-pike": {
+    image: chip_provider_pike,
+    asset: "nitro_image_ffb562eee2949f9cb9a89123f3cbdc2a6f85f70b90a9c764d8cac68dbcd042f1",
   },
   server: {
     image: chip_server,

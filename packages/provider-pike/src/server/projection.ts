@@ -1,4 +1,5 @@
 import {
+  NonNegativeInt,
   PositiveInt,
   type MessageId,
   type NodeId,
@@ -27,7 +28,6 @@ import {
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
-import * as Schema from "effect/Schema";
 
 import type {
   PikeContextOccupancyWire,
@@ -40,26 +40,10 @@ import type {
 } from "./hostProtocolSchema.ts";
 import {
   formatUndecidedProjectTrustNotice,
+  tryParseJsonObject,
   type PikeMcpElicitationPayloadWire,
-  type PikeProjectTrustNotice,
   type PikeToolApprovalPayloadWire,
 } from "./safety.ts";
-
-const decodeJsonUnknown = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
-
-function tryParseJsonRecord(raw: string): Record<string, unknown> | undefined {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return undefined;
-  try {
-    const parsed = decodeJsonUnknown(trimmed);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 function nonNegativeInt(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value)) return 0;
@@ -298,7 +282,6 @@ export interface PikeProjectionState {
   readonly requestIdByInteractionId: Map<string, string>;
   readonly requestIdByHostRequestId: Map<string, string>;
   readonly emittedTrustNoticeKeys: Set<string>;
-  pendingTrustNotice: PikeProjectTrustNotice | null;
 }
 
 export interface PikeProjectorHooks {
@@ -310,16 +293,21 @@ export class PikeTurnProjector {
   readonly state: PikeProjectionState;
   private readonly driver: ProviderAdapter.ProviderAdapterV2["Service"]["driver"];
   private readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  private readonly threadId: ThreadId;
+  private readonly initialResources: PikeReadResourcesWire;
   private readonly hooks: PikeProjectorHooks;
 
   constructor(input: {
     readonly driver: ProviderAdapter.ProviderAdapterV2["Service"]["driver"];
     readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+    readonly threadId: ThreadId;
     readonly initialSnapshot: PikeReadModelSnapshotWire;
     readonly hooks?: PikeProjectorHooks;
   }) {
     this.driver = input.driver;
     this.idAllocator = input.idAllocator;
+    this.threadId = input.threadId;
+    this.initialResources = input.initialSnapshot.resources;
     this.hooks = input.hooks ?? {};
     const retained = new Set<string>(input.initialSnapshot.retained_turn_ids ?? []);
     const contextWindows = new Map<string, number>();
@@ -348,60 +336,86 @@ export class PikeTurnProjector {
       requestIdByInteractionId: new Map(),
       requestIdByHostRequestId: new Map(),
       emittedTrustNoticeKeys: new Set(),
-      pendingTrustNotice: null,
     };
-    this.queueTrustNoticeIfNeeded(input.initialSnapshot.cwd, input.initialSnapshot.resources);
   }
 
-  private queueTrustNoticeIfNeeded(cwd: string, resources: PikeReadResourcesWire): void {
-    const notice = formatUndecidedProjectTrustNotice(cwd, resources);
-    if (notice === undefined) {
-      this.state.pendingTrustNotice = null;
-      return;
-    }
-    if (this.state.emittedTrustNoticeKeys.has(notice.key)) {
-      return;
-    }
-    this.state.pendingTrustNotice = notice;
+  emitInitialNotices(now: DateTime.Utc): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    return this.emitTrustNoticeIfNeeded(this.state.cwd, this.initialResources, now);
   }
 
-  private flushPendingTrustNotice(
-    turn: ActivePikeTurnContext,
+  private emitTrustNoticeIfNeeded(
+    cwd: string,
+    resources: PikeReadResourcesWire,
     now: DateTime.Utc,
   ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
-    const notice = this.state.pendingTrustNotice;
-    if (notice === null) return [];
-    this.state.pendingTrustNotice = null;
-    if (this.state.emittedTrustNoticeKeys.has(notice.key)) return [];
+    const notice = formatUndecidedProjectTrustNotice(cwd, resources);
+    if (notice === undefined || this.state.emittedTrustNoticeKeys.has(notice.key)) {
+      return [];
+    }
     this.state.emittedTrustNoticeKeys.add(notice.key);
 
-    const nativeItemId = `project-trust-notice:${turn.providerTurn.id}:${this.state.emittedTrustNoticeKeys.size}`;
+    const turn = this.state.activeTurn;
+    if (turn !== null) {
+      const nativeItemId = `project-trust-notice:${turn.providerTurn.id}:${this.state.emittedTrustNoticeKeys.size}`;
+      const itemId = this.idAllocator.derive.turnItemFromProviderItem({
+        driver: this.driver,
+        nativeItemId,
+      });
+      const nodeId = this.idAllocator.derive.nodeFromProviderItem({
+        driver: this.driver,
+        nativeItemId,
+      });
+      const ordinal = turn.nextOrdinal;
+      turn.nextOrdinal += 1;
+
+      return [
+        this.makeNodeEvent(turn, nodeId, "system", "completed", nativeItemId, now, now),
+        {
+          type: "turn_item.updated",
+          driver: this.driver,
+          turnItem: {
+            id: itemId,
+            threadId: turn.threadId,
+            runId: turn.runId,
+            nodeId,
+            providerThreadId: turn.providerThread.id,
+            providerTurnId: turn.providerTurn.id,
+            nativeItemRef: this.strongRef(nativeItemId),
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: notice.title,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "system_notice",
+            level: "warning",
+            message: notice.message,
+          },
+        },
+      ];
+    }
+
+    const nativeItemId = `project-trust-notice:session:${this.state.sessionId || this.threadId}:${this.state.emittedTrustNoticeKeys.size}`;
     const itemId = this.idAllocator.derive.turnItemFromProviderItem({
       driver: this.driver,
       nativeItemId,
     });
-    const nodeId = this.idAllocator.derive.nodeFromProviderItem({
-      driver: this.driver,
-      nativeItemId,
-    });
-    const ordinal = turn.nextOrdinal;
-    turn.nextOrdinal += 1;
-
     return [
-      this.makeNodeEvent(turn, nodeId, "system", "completed", nativeItemId, now, now),
       {
         type: "turn_item.updated",
         driver: this.driver,
+        sessionScoped: true,
         turnItem: {
           id: itemId,
-          threadId: turn.threadId,
-          runId: turn.runId,
-          nodeId,
-          providerThreadId: turn.providerThread.id,
-          providerTurnId: turn.providerTurn.id,
+          threadId: this.threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: this.state.providerThread?.id ?? null,
+          providerTurnId: null,
           nativeItemRef: this.strongRef(nativeItemId),
           parentItemId: null,
-          ordinal,
+          ordinal: NonNegativeInt.make(0),
           status: "completed",
           title: notice.title,
           startedAt: now,
@@ -425,10 +439,6 @@ export class PikeTurnProjector {
 
   getPendingInteraction(requestId: RuntimeRequestId): PendingPikeInteraction | undefined {
     return this.state.pendingInteractionsByRequestId.get(String(requestId));
-  }
-
-  hasPendingInteractionForId(interactionId: string): boolean {
-    return this.state.requestIdByInteractionId.has(interactionId);
   }
 
   private deletePendingInteraction(pending: PendingPikeInteraction): void {
@@ -772,10 +782,36 @@ export class PikeTurnProjector {
         providerTurn,
       });
     }
-    if (this.state.activeTurn !== null) {
-      events.push(...this.flushPendingTrustNotice(this.state.activeTurn, input.now));
-    }
     return events;
+  }
+
+  confirmTurnNativeId(
+    nativeTurnId: string | undefined,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const turn = this.state.activeTurn;
+    const trimmed = nativeTurnId?.trim();
+    if (turn === null || !trimmed || turn.nativeTurnId === trimmed) {
+      return [];
+    }
+    turn.nativeTurnId = trimmed;
+    turn.providerTurn = {
+      ...turn.providerTurn,
+      nativeTurnRef: this.strongRef(trimmed),
+    };
+    return [
+      {
+        type: "provider_turn.updated",
+        driver: this.driver,
+        threadId: turn.threadId,
+        providerTurn: turn.providerTurn,
+      },
+    ];
+  }
+
+  rollbackTurn(runId: RunId): void {
+    if (this.state.activeTurn?.runId === runId) {
+      this.state.activeTurn = null;
+    }
   }
 
   registerPendingSteer(input: {
@@ -800,6 +836,21 @@ export class PikeTurnProjector {
     };
   }
 
+  isPendingSteerActive(messageId: MessageId): boolean {
+    const turn = this.state.activeTurn;
+    if (turn === null) return false;
+    return turn.pendingSteers.some((entry) => entry.messageId === messageId);
+  }
+
+  rollbackPendingSteer(messageId: MessageId): void {
+    const turn = this.state.activeTurn;
+    if (turn === null) return;
+    const idx = turn.pendingSteers.findIndex((entry) => entry.messageId === messageId);
+    if (idx >= 0) {
+      turn.pendingSteers.splice(idx, 1);
+    }
+  }
+
   applySnapshot(
     snapshot: PikeReadModelSnapshotWire,
     now: DateTime.Utc,
@@ -818,11 +869,9 @@ export class PikeTurnProjector {
     for (const tid of snapshot.retained_turn_ids ?? []) {
       if (tid.trim().length > 0) this.state.retainedTurnIds.add(tid.trim());
     }
-    this.queueTrustNoticeIfNeeded(snapshot.cwd || this.state.cwd, snapshot.resources);
-    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
-    if (this.state.activeTurn !== null) {
-      events.push(...this.flushPendingTrustNotice(this.state.activeTurn, now));
-    }
+    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [
+      ...this.emitTrustNoticeIfNeeded(snapshot.cwd || this.state.cwd, snapshot.resources, now),
+    ];
     if (snapshot.context_occupancy !== undefined) {
       events.push(...this.applyTelemetry(snapshot.context_occupancy, snapshot.turn_telemetry, now));
     }
@@ -1054,8 +1103,14 @@ export class PikeTurnProjector {
           events.push(
             this.makeNodeEvent(turn, nodeId, "tool_call", "running", toolCallId, now, null),
           );
-        } else if (patch.tool.arguments_json.length > 0) {
-          state.argumentsJson = patch.tool.arguments_json;
+        } else {
+          const startedName = patch.tool.tool_name.trim();
+          if (startedName.length > 0 && startedName !== state.toolName) {
+            state.toolName = startedName;
+          }
+          if (patch.tool.arguments_json.length > 0) {
+            state.argumentsJson = patch.tool.arguments_json;
+          }
         }
         events.push(this.makeToolItemEvent(turn, state, "running", now, null));
         return events;
@@ -1109,6 +1164,13 @@ export class PikeTurnProjector {
             settled: false,
           };
           turn.tools.set(toolCallId, state);
+        }
+        const completedName = patch.record.tool_name?.trim();
+        if (completedName && completedName.length > 0 && completedName !== state.toolName) {
+          state.toolName = completedName;
+        }
+        if (patch.record.arguments_json && patch.record.arguments_json.length > 0) {
+          state.argumentsJson = patch.record.arguments_json;
         }
         state.settled = true;
         if (patch.record.content !== undefined) {
@@ -1272,11 +1334,7 @@ export class PikeTurnProjector {
       }
 
       case "resources_reloaded": {
-        this.queueTrustNoticeIfNeeded(this.state.cwd, patch.resources);
-        if (this.state.activeTurn !== null) {
-          return this.flushPendingTrustNotice(this.state.activeTurn, now);
-        }
-        return [];
+        return this.emitTrustNoticeIfNeeded(this.state.cwd, patch.resources, now);
       }
 
       case "run_finished": {
@@ -1723,9 +1781,9 @@ export class PikeTurnProjector {
       updatedAt,
     } as const;
 
-    const parsedArgs = tryParseJsonRecord(tool.argumentsJson);
+    const parsedArgs = tryParseJsonObject(tool.argumentsJson);
     const parsedDetails = record?.details_json
-      ? tryParseJsonRecord(record.details_json)
+      ? tryParseJsonObject(record.details_json)
       : undefined;
 
     if (tool.toolName === "bash") {

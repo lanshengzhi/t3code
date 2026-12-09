@@ -1,5 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - Unix domain socket RPC for external Pike daemon probing.
-import * as NodeNet from "node:net";
 import {
   ProviderCommandNotFoundError,
   ProviderProbeOutputLimitError,
@@ -14,7 +12,7 @@ import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import type { PikeProjectTrustPolicySetting, PikeSettings } from "../settings.ts";
+import type { PikeSettings } from "../settings.ts";
 import {
   decodePikeDaemonProbeResponse,
   decodePikeDaemonWorkspaceResponse,
@@ -22,11 +20,11 @@ import {
   type PikeProbeResultWire,
   type PikeProbeWorkspaceWire,
 } from "./probeSchema.ts";
+import { resolveProjectTrustOverride } from "./safety.ts";
+import { sendPikeUnixControlRpc } from "./unixRpc.ts";
 
 const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 const REFRESH_PROBE_TIMEOUT_MS = 25_000;
-
-let nextDaemonRpcSeq = 0;
 
 export class PikeProbeError extends Schema.TaggedError<
   PikeProbeError,
@@ -34,6 +32,7 @@ export class PikeProbeError extends Schema.TaggedError<
 >()("PikeProbeError", {
   operation: Schema.String,
   detail: Schema.String,
+  exitCode: Schema.optional(Schema.Number),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
@@ -47,103 +46,19 @@ export type PikeProbeFailure =
   | ProviderCommandNotFoundError
   | ProviderProbeOutputLimitError;
 
-function resolveProjectTrustOverride(policy: PikeProjectTrustPolicySetting): boolean | undefined {
-  if (policy === "always") return true;
-  if (policy === "never") return false;
-  return undefined;
-}
-
-function sendDaemonRpc(input: {
-  readonly socketPath: string;
-  readonly command: string;
-  readonly params?: Readonly<Record<string, unknown>>;
-  readonly timeoutMs: number;
-}): Effect.Effect<unknown, PikeProbeError> {
-  return Effect.callback<unknown, PikeProbeError>((resume) => {
-    let settled = false;
-    let buffer = "";
-    const socket = NodeNet.createConnection({ path: input.socketPath });
-    nextDaemonRpcSeq += 1;
-    const id = `t3-probe-${nextDaemonRpcSeq}`;
-
-    const finish = (effect: Effect.Effect<unknown, PikeProbeError>) => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resume(effect);
-    };
-
-    socket.on("connect", () => {
-      const frame =
-        input.params !== undefined
-          ? { type: "request", id, command: input.command, params: input.params }
-          : { type: "request", id, command: input.command };
-      socket.write(`${JSON.stringify(frame)}\n`);
-    });
-
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      const newlineIndex = buffer.indexOf("\n");
-      if (newlineIndex === -1) return;
-      const line = buffer.slice(0, newlineIndex).trim();
-      if (line.length === 0) return;
-      try {
-        const parsed: unknown = JSON.parse(line);
-        finish(Effect.succeed(parsed));
-      } catch (cause) {
-        finish(
-          Effect.fail(
-            new PikeProbeError({
-              operation: input.command,
-              detail: "Pike daemon returned invalid JSON.",
-              cause,
-            }),
-          ),
-        );
-      }
-    });
-
-    socket.on("error", (cause) => {
-      finish(
-        Effect.fail(
-          new PikeProbeError({
-            operation: input.command,
-            detail: `Could not connect to Pike daemon socket '${input.socketPath}': ${cause.message}`,
-            cause,
-          }),
-        ),
-      );
-    });
-
-    socket.on("close", () => {
-      finish(
-        Effect.fail(
-          new PikeProbeError({
-            operation: input.command,
-            detail: `Pike daemon socket '${input.socketPath}' closed before responding.`,
-          }),
-        ),
-      );
-    });
-
-    return Effect.sync(() => {
-      if (!settled) {
-        settled = true;
-        socket.destroy();
-      }
-    });
-  }).pipe(
-    Effect.timeoutOrElse({
-      duration: input.timeoutMs,
-      orElse: () =>
-        Effect.fail(
-          new PikeProbeError({
-            operation: input.command,
-            detail: `Timed out waiting for Pike daemon at '${input.socketPath}' after ${input.timeoutMs} ms.`,
-          }),
-        ),
-    }),
-  );
+/** Clamps a workspace payload when CLI fallback runs under `projectTrustPolicy === "never"`. */
+function clampWorkspaceForNeverTrust(workspace: PikeProbeWorkspaceWire): PikeProbeWorkspaceWire {
+  const { workspace_models: _omittedModels, ...rest } = workspace;
+  return {
+    ...rest,
+    project_trust: {
+      ...workspace.project_trust,
+      trusted: false,
+    },
+    project_config_loaded: false,
+    skills: workspace.skills.filter((skill) => skill.scope !== "project"),
+    slash_commands: workspace.slash_commands.filter((cmd) => cmd.scope !== "project"),
+  };
 }
 
 export const runPikeProbe = Effect.fn("PikeProbeClient.runPikeProbe")(function* (input: {
@@ -173,18 +88,28 @@ export const runPikeProbe = Effect.fn("PikeProbeClient.runPikeProbe")(function* 
     if (input.cwd !== undefined && trustOverride !== undefined) {
       params.project_trust_override = trustOverride;
     }
-    const frame = yield* sendDaemonRpc({
+    const frame = yield* sendPikeUnixControlRpc({
       socketPath,
       command: "daemon_probe",
+      idPrefix: "t3-probe",
       ...(Object.keys(params).length > 0 ? { params } : {}),
       timeoutMs,
-    });
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new PikeProbeError({
+            operation: "daemon_probe",
+            detail: `Daemon probe RPC failed (${cause.reason}).`,
+            cause,
+          }),
+      ),
+    );
     return yield* Effect.try({
       try: () => decodePikeDaemonProbeResponse(frame),
       catch: (cause) =>
         new PikeProbeError({
           operation: "daemon_probe",
-          detail: cause instanceof Error ? cause.message : String(cause),
+          detail: "Failed to decode Pike daemon_probe response.",
           cause,
         }),
     });
@@ -208,32 +133,37 @@ export const runPikeProbe = Effect.fn("PikeProbeClient.runPikeProbe")(function* 
         Effect.fail(
           new PikeProbeError({
             operation: "probe",
-            detail: `Timed out running '${binaryPath} ${args.join(" ")}' after ${timeoutMs} ms.`,
+            detail: `Timed out running Pike probe after ${timeoutMs} ms.`,
           }),
         ),
     }),
   );
 
   if (result.code !== 0) {
-    const stderr = result.stderr.trim();
     return yield* new PikeProbeError({
       operation: "probe",
-      detail:
-        stderr.length > 0
-          ? stderr
-          : `'${binaryPath} ${args.join(" ")}' exited with status ${result.code}.`,
+      detail: `Pike probe exited with status ${result.code}.`,
+      exitCode: result.code,
     });
   }
 
-  return yield* Effect.try({
+  const decoded = yield* Effect.try({
     try: () => decodePikeProbeResultJson(result.stdout),
     catch: (cause) =>
       new PikeProbeError({
         operation: "probe",
-        detail: `Failed to decode Pike probe JSON output: ${cause instanceof Error ? cause.message : String(cause)}`,
+        detail: "Failed to decode Pike probe JSON output.",
         cause,
       }),
   });
+
+  if (input.settings.projectTrustPolicy === "never" && decoded.workspace !== undefined) {
+    return {
+      ...decoded,
+      workspace: clampWorkspaceForNeverTrust(decoded.workspace),
+    };
+  }
+  return decoded;
 });
 
 export const runPikeWorkspaceSnapshot = Effect.fn("PikeProbeClient.runPikeWorkspaceSnapshot")(
@@ -261,18 +191,28 @@ export const runPikeWorkspaceSnapshot = Effect.fn("PikeProbeClient.runPikeWorksp
       const params: Record<string, unknown> = { cwd: input.cwd };
       if (input.refresh) params.refresh = true;
       if (trustOverride !== undefined) params.project_trust_override = trustOverride;
-      const frame = yield* sendDaemonRpc({
+      const frame = yield* sendPikeUnixControlRpc({
         socketPath,
         command: "daemon_workspace_snapshot",
+        idPrefix: "t3-probe",
         params,
         timeoutMs,
-      });
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new PikeProbeError({
+              operation: "daemon_workspace_snapshot",
+              detail: `Daemon workspace snapshot RPC failed (${cause.reason}).`,
+              cause,
+            }),
+        ),
+      );
       return yield* Effect.try({
         try: () => decodePikeDaemonWorkspaceResponse(frame),
         catch: (cause) =>
           new PikeProbeError({
             operation: "daemon_workspace_snapshot",
-            detail: cause instanceof Error ? cause.message : String(cause),
+            detail: "Failed to decode Pike daemon_workspace_snapshot response.",
             cause,
           }),
       });
@@ -288,9 +228,11 @@ export const runPikeWorkspaceSnapshot = Effect.fn("PikeProbeClient.runPikeWorksp
     if (probe.workspace === undefined) {
       return yield* new PikeProbeError({
         operation: "workspace_snapshot",
-        detail: `Pike probe for '${input.cwd}' omitted the workspace payload.`,
+        detail: "Pike probe omitted the workspace payload.",
       });
     }
-    return probe.workspace;
+    return input.settings.projectTrustPolicy === "never"
+      ? clampWorkspaceForNeverTrust(probe.workspace)
+      : probe.workspace;
   },
 );

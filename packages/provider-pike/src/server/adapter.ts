@@ -8,14 +8,8 @@ import {
   type ProviderSessionId,
   type ThreadId,
 } from "@t3tools/contracts";
-import {
-  ProviderAdapterDriverCreateError,
-  type ProviderAdapterDriver,
-  type ProviderAdapterDriverCreateInput,
-} from "@t3tools/provider-core/server/adapterDriver";
 import { brokenVersionDetail } from "@t3tools/provider-core/server/compatibility";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -36,7 +30,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
-import { PikeSettings, type PikeProjectTrustPolicySetting } from "../settings.ts";
+import type { PikeSettings } from "../settings.ts";
 import { makePikeDaemonSupervisor, type PikeDaemonSupervisor } from "./daemonSupervisor.ts";
 import {
   type PikeHandshakeResult,
@@ -68,11 +62,11 @@ import {
   decodePikeToolApprovalPayload,
   describeMcpElicitationOptions,
   describeToolApproval,
+  resolveProjectTrustOverride,
   serializeExecutionPolicyKey,
 } from "./safety.ts";
 
 export const PIKE_PROVIDER = ProviderDriverKind.make("pike");
-const DEFAULT_PIKE_SETTINGS = Schema.decodeSync(PikeSettings)({});
 const DEFAULT_HISTORY_PROJECTION: PikeHistoryProjection = "metadata_only";
 const DEFAULT_MCP_AUTH_REFRESH_TIMEOUT_MS = 5_000;
 
@@ -187,10 +181,22 @@ function normalizeModelForPike(model: string): string | undefined {
   return trimmed;
 }
 
-function resolveProjectTrustOverride(policy: PikeProjectTrustPolicySetting): boolean | undefined {
-  if (policy === "always") return true;
-  if (policy === "never") return false;
-  return undefined;
+function canonicalizePikeModel(
+  model: string | undefined,
+  provider?: string | undefined,
+  requestedQualified?: string | undefined,
+): string | undefined {
+  const trimmed = model !== undefined ? normalizeModelForPike(model) : undefined;
+  if (trimmed === undefined) return requestedQualified;
+  if (trimmed.includes("/")) return trimmed;
+  const trimmedProvider = provider?.trim();
+  if (trimmedProvider && trimmedProvider.length > 0) {
+    return `${trimmedProvider}/${trimmed}`;
+  }
+  if (requestedQualified !== undefined && requestedQualified.endsWith(`/${trimmed}`)) {
+    return requestedQualified;
+  }
+  return trimmed;
 }
 
 function resolveCodemodeFromSelection(
@@ -205,6 +211,10 @@ function resolveCodemodeFromSelection(
     return settings.defaultCodemode;
   }
   return undefined;
+}
+
+function resolveEffectiveCodemode(selection: ModelSelection, settings: PikeSettings): string {
+  return resolveCodemodeFromSelection(selection, settings) ?? "off";
 }
 
 function buildDaemonSessionKey(instanceId: ProviderInstanceId, threadId: ThreadId): string {
@@ -264,7 +274,6 @@ function buildPikeSessionSpec(input: {
     host_system_suffix: input.mcpBundle.hostSystemSuffix,
     shell_env: input.mcpBundle.shellEnv,
     allow_interactions: true,
-    async_mcp_startup: true,
     history_projection: input.historyProjection,
   };
 }
@@ -272,26 +281,52 @@ function buildPikeSessionSpec(input: {
 function planPikeSelectionTransition(
   input: ProviderSelectionTransitionInput,
   liveSessions: ReadonlyMap<ProviderSessionId, LiveSessionGenesisEntry>,
+  committedGenesisThreads: ReadonlySet<ThreadId>,
+  settings: PikeSettings,
 ): ProviderSelectionTransitionPlan {
-  const currentCodemode = getModelSelectionStringOptionValue(input.current, "codemode");
-  const targetCodemode = getModelSelectionStringOptionValue(input.target, "codemode");
+  const currentCodemode = resolveEffectiveCodemode(input.current, settings);
+  const targetCodemode = resolveEffectiveCodemode(input.target, settings);
   if (currentCodemode !== targetCodemode) {
     let hasCommittedGenesis = false;
-    // Prefer an exact modelSelection match when multiple threads share this adapter instance.
-    for (const entry of liveSessions.values()) {
-      if (
-        entry.modelSelection.model === input.current.model &&
-        getModelSelectionStringOptionValue(entry.modelSelection, "codemode") === currentCodemode &&
-        entry.hasCommittedGenesis
-      ) {
-        hasCommittedGenesis = true;
-        break;
+    if (input.threadId !== undefined) {
+      let matchedLive: LiveSessionGenesisEntry | undefined;
+      for (const entry of liveSessions.values()) {
+        if (entry.threadId === input.threadId) {
+          matchedLive = entry;
+          break;
+        }
       }
-    }
-    if (!hasCommittedGenesis && liveSessions.size === 1) {
-      const only = liveSessions.values().next().value;
-      if (only?.hasCommittedGenesis) {
-        hasCommittedGenesis = true;
+      hasCommittedGenesis =
+        matchedLive !== undefined
+          ? matchedLive.hasCommittedGenesis
+          : committedGenesisThreads.has(input.threadId) || input.hasPriorTurns === true;
+    } else if (input.hasPriorTurns === true) {
+      hasCommittedGenesis = true;
+    } else {
+      const matchingEntries: Array<LiveSessionGenesisEntry> = [];
+      for (const entry of liveSessions.values()) {
+        if (
+          normalizeModelForPike(entry.modelSelection.model) ===
+            normalizeModelForPike(input.current.model) &&
+          resolveEffectiveCodemode(entry.modelSelection, settings) === currentCodemode
+        ) {
+          matchingEntries.push(entry);
+        }
+      }
+      if (matchingEntries.length === 1) {
+        hasCommittedGenesis = matchingEntries[0]!.hasCommittedGenesis;
+      } else if (matchingEntries.length > 1) {
+        // Avoid cross-thread false rejection if an ambiguous caller omits threadId.
+        hasCommittedGenesis = matchingEntries.every((entry) => entry.hasCommittedGenesis);
+      } else if (liveSessions.size === 1) {
+        const only = liveSessions.values().next().value;
+        if (
+          only !== undefined &&
+          resolveEffectiveCodemode(only.modelSelection, settings) === currentCodemode &&
+          only.hasCommittedGenesis
+        ) {
+          hasCommittedGenesis = true;
+        }
       }
     }
     if (!hasCommittedGenesis) {
@@ -374,6 +409,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
     }));
 
   const liveSessions = new Map<ProviderSessionId, LiveSessionGenesisEntry>();
+  const committedGenesisThreads = new Set<ThreadId>();
   const defaultProjection = options.historyProjection ?? DEFAULT_HISTORY_PROJECTION;
 
   const attachWithCompatibilityCheck = Effect.fn("PikeAdapterV2.attachWithCompatibilityCheck")(
@@ -457,7 +493,14 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
     checksVersionAtHandshake: true,
     getCapabilities: () => Effect.succeed(PIKE_CAPABILITIES_M1),
     planSelectionTransition: (input) =>
-      Effect.succeed(planPikeSelectionTransition(input, liveSessions)),
+      Effect.succeed(
+        planPikeSelectionTransition(
+          input,
+          liveSessions,
+          committedGenesisThreads,
+          effectiveSettings,
+        ),
+      ),
     openSession: Effect.fn("PikeAdapterV2.openSession")(function* (sessionInput) {
       const cwd = sessionInput.runtimePolicy.cwd ?? host.paths.cwd;
       const daemonKey = buildDaemonSessionKey(options.instanceId, sessionInput.threadId);
@@ -497,9 +540,23 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         hasCommittedGenesis: handshake.snapshot.has_committed_genesis,
         modelSelection: sessionInput.modelSelection,
       };
+      if (handshake.snapshot.has_committed_genesis) {
+        committedGenesisThreads.add(sessionInput.threadId);
+      }
       liveSessions.set(sessionInput.providerSessionId, genesisEntry);
 
       let currentSelection = sessionInput.modelSelection;
+      let appliedModel = handshake.reused
+        ? (canonicalizePikeModel(
+            handshake.model || handshake.snapshot.model,
+            handshake.snapshot.provider,
+            normalizeModelForPike(sessionInput.modelSelection.model),
+          ) ?? normalizeModelForPike(sessionInput.modelSelection.model))
+        : (normalizeModelForPike(sessionInput.modelSelection.model) ??
+          canonicalizePikeModel(
+            handshake.model || handshake.snapshot.model,
+            handshake.snapshot.provider,
+          ));
       let currentRuntimePolicy = sessionInput.runtimePolicy;
       let currentCwd = handshake.cwd || cwd;
       let appliedExecutionPolicyKey = serializeExecutionPolicyKey(initialExecutionPolicy);
@@ -526,17 +583,25 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         function* () {
           if (pendingModelSwitch === undefined || sessionClosed) return;
           const targetModel = pendingModelSwitch;
-          pendingModelSwitch = undefined;
-          yield* client.switchModel(targetModel).pipe(
-            Effect.tap((switched) =>
-              Effect.sync(() => {
-                if (switched.model.trim().length > 0) {
-                  projector.state.activeModel = switched.model.trim();
-                }
-              }),
+          const switched = yield* client.switchModel(targetModel).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: PIKE_PROVIDER,
+                  detail: "Failed to switch Pike model.",
+                  cause,
+                }),
             ),
-            Effect.ignoreCause({ log: true }),
           );
+          const resolvedModel =
+            canonicalizePikeModel(switched.model, switched.provider, targetModel) ?? targetModel;
+          appliedModel = resolvedModel;
+          projector.state.activeModel = resolvedModel;
+          currentSelection = { ...currentSelection, model: resolvedModel };
+          genesisEntry.modelSelection = currentSelection;
+          if (pendingModelSwitch === targetModel) {
+            pendingModelSwitch = undefined;
+          }
         },
       );
 
@@ -544,10 +609,12 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
       const projector = new PikeTurnProjector({
         driver: PIKE_PROVIDER,
         idAllocator,
+        threadId: sessionInput.threadId,
         initialSnapshot: handshake.snapshot,
         hooks: {
           onGenesisCommitted: () => {
             genesisEntry.hasCommittedGenesis = true;
+            committedGenesisThreads.add(sessionInput.threadId);
           },
           onTurnSettled: () => {
             if (pendingModelSwitch !== undefined) {
@@ -556,10 +623,11 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           },
         },
       });
+      const initialNoticeNow = yield* DateTime.now;
+      yield* emitEvents(projector.emitInitialNotices(initialNoticeNow));
 
-      const handleInboundEvent = Effect.fn("PikeAdapterV2.handleInboundEvent")(function* (
-        frame: PikeInboundEventFrame,
-      ) {
+      // Per-event hot path covered by the session's event pump fiber.
+      const handleInboundEvent = Effect.fnUntraced(function* (frame: PikeInboundEventFrame) {
         const now = yield* DateTime.now;
         if (frame.type === "event" && frame.event === "snapshot") {
           const projected = projector.applySnapshot(frame.snapshot, now);
@@ -568,6 +636,13 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         }
         if (frame.type === "event" && frame.event === "patch") {
           if (frame.patch.kind === "session_settings_changed") {
+            if (frame.patch.model !== undefined && frame.patch.model.trim().length > 0) {
+              appliedModel = canonicalizePikeModel(
+                frame.patch.model,
+                frame.patch.provider,
+                appliedModel,
+              );
+            }
             if (frame.patch.thinking_level !== undefined) {
               appliedThinking = frame.patch.thinking_level;
             }
@@ -582,7 +657,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           yield* emitEvents(projected);
           if (deferredSwitchPending) {
             deferredSwitchPending = false;
-            yield* executeDeferredModelSwitch();
+            yield* executeDeferredModelSwitch().pipe(Effect.ignoreCause({ log: true }));
           }
           return;
         }
@@ -900,8 +975,8 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
 
       const applyLiveSelectionOptions = Effect.fn("PikeAdapterV2.applyLiveSelectionOptions")(
         function* (previous: ModelSelection, next: ModelSelection, allowIdleModelSwitch: boolean) {
-          const prevCodemode = resolveCodemodeFromSelection(previous, effectiveSettings);
-          const nextCodemode = resolveCodemodeFromSelection(next, effectiveSettings);
+          const prevCodemode = resolveEffectiveCodemode(previous, effectiveSettings);
+          const nextCodemode = resolveEffectiveCodemode(next, effectiveSettings);
           if (prevCodemode !== nextCodemode && projector.state.hasCommittedGenesis) {
             return yield* new ProviderAdapter.ProviderAdapterProtocolError({
               driver: PIKE_PROVIDER,
@@ -920,7 +995,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
                 (cause) =>
                   new ProviderAdapter.ProviderAdapterProtocolError({
                     driver: PIKE_PROVIDER,
-                    detail: cause.message,
+                    detail: "Failed to update Pike thinking level.",
                     cause,
                   }),
               ),
@@ -956,7 +1031,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
                   (cause) =>
                     new ProviderAdapter.ProviderAdapterProtocolError({
                       driver: PIKE_PROVIDER,
-                      detail: cause.message,
+                      detail: "Failed to update Pike prompt cache policy.",
                       cause,
                     }),
                 ),
@@ -966,31 +1041,35 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           }
 
           const nextModel = normalizeModelForPike(next.model);
-          const prevModel = normalizeModelForPike(previous.model);
-          if (nextModel !== undefined && nextModel !== prevModel) {
+          let committedSelection = next;
+          if (nextModel !== undefined && nextModel !== appliedModel) {
             if (projector.state.activeTurn !== null || !allowIdleModelSwitch) {
-              // Defer SwitchModel until active turn settles so a single turn never mixes models.
+              // Defer SwitchModel until active turn settles; keep committed model unchanged until RPC succeeds.
               pendingModelSwitch = nextModel;
+              committedSelection = { ...next, model: currentSelection.model };
             } else {
-              pendingModelSwitch = undefined;
               const switched = yield* client.switchModel(nextModel).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ProviderAdapter.ProviderAdapterProtocolError({
                       driver: PIKE_PROVIDER,
-                      detail: cause.message,
+                      detail: "Failed to switch Pike model.",
                       cause,
                     }),
                 ),
               );
-              if (switched.model.trim().length > 0) {
-                projector.state.activeModel = switched.model.trim();
-              }
+              const resolvedModel =
+                canonicalizePikeModel(switched.model, switched.provider, nextModel) ?? nextModel;
+              appliedModel = resolvedModel;
+              projector.state.activeModel = resolvedModel;
+              pendingModelSwitch = undefined;
             }
+          } else if (nextModel !== undefined && nextModel === appliedModel) {
+            pendingModelSwitch = undefined;
           }
 
-          currentSelection = next;
-          genesisEntry.modelSelection = next;
+          currentSelection = committedSelection;
+          genesisEntry.modelSelection = committedSelection;
         },
       );
 
@@ -1049,7 +1128,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             (cause) =>
               new ProviderAdapter.ProviderAdapterProtocolError({
                 driver: PIKE_PROVIDER,
-                detail: cause.message,
+                detail: "Failed to update Pike execution policy.",
                 cause,
               }),
           ),
@@ -1069,7 +1148,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             (cause) =>
               new ProviderAdapter.ProviderAdapterProtocolError({
                 driver: PIKE_PROVIDER,
-                detail: cause.message,
+                detail: "Failed to reconcile Pike MCP servers.",
                 cause,
               }),
           ),
@@ -1121,11 +1200,31 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           projector.state.cwd = currentCwd;
           projector.state.hasCommittedGenesis = handshake.snapshot.has_committed_genesis;
           genesisEntry.hasCommittedGenesis = handshake.snapshot.has_committed_genesis;
+          if (handshake.snapshot.has_committed_genesis) {
+            committedGenesisThreads.add(sessionInput.threadId);
+          }
+          appliedModel = normalizeModelForPike(handshake.model || currentSelection.model);
           const reattachNow = yield* DateTime.now;
           yield* emitEvents(projector.applySnapshot(handshake.snapshot, reattachNow));
           pumpFiber = yield* startEventPump(client).pipe(Scope.provide(runtimeScope));
         },
       );
+
+      const makeTurnStartError = (
+        input: Pick<
+          ProviderAdapter.ProviderAdapterV2TurnInput,
+          "threadId" | "providerThread" | "runId"
+        >,
+        cause: unknown,
+      ) =>
+        new ProviderAdapter.ProviderAdapterTurnStartError({
+          driver: PIKE_PROVIDER,
+          threadId: input.threadId,
+          providerThreadId: input.providerThread.id,
+          runId: input.runId,
+          refusedBeforePrompt: true,
+          cause,
+        });
 
       return {
         instanceId: options.instanceId,
@@ -1147,7 +1246,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
               (cause) =>
                 new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: PIKE_PROVIDER,
-                  detail: cause.message,
+                  detail: "Failed to query Pike native turn retention.",
                   cause,
                 }),
             ),
@@ -1198,105 +1297,69 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         }),
         startTurn: Effect.fn("PikeAdapterV2.startTurn")(function* (input) {
           if (pendingModelSwitch !== undefined && projector.state.activeTurn === null) {
-            yield* executeDeferredModelSwitch();
+            yield* executeDeferredModelSwitch().pipe(
+              Effect.mapError((cause) => makeTurnStartError(input, cause)),
+            );
           }
           yield* syncExecutionPolicy(input.runtimePolicy).pipe(
             Effect.andThen(syncMcpServers()),
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterTurnStartError({
-                  driver: PIKE_PROVIDER,
-                  threadId: input.threadId,
-                  providerThreadId: input.providerThread.id,
-                  runId: input.runId,
-                  refusedBeforePrompt: true,
-                  cause,
-                }),
-            ),
-          );
-          yield* applyLiveSelectionOptions(currentSelection, input.modelSelection, true).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterTurnStartError({
-                  driver: PIKE_PROVIDER,
-                  threadId: input.threadId,
-                  providerThreadId: input.providerThread.id,
-                  runId: input.runId,
-                  refusedBeforePrompt: true,
-                  cause,
-                }),
-            ),
+            Effect.andThen(applyLiveSelectionOptions(currentSelection, input.modelSelection, true)),
+            Effect.mapError((cause) => makeTurnStartError(input, cause)),
           );
           const turnNow = yield* DateTime.now;
+          const preStartEvents = projector.beginTurn({
+            turnInput: input,
+            nativeTurnId: undefined,
+            now: turnNow,
+          });
           const result = yield* client
             .submitPrompt({
               prompt: input.message.text,
               rejectIfBusy: true,
             })
             .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver: PIKE_PROVIDER,
-                    threadId: input.threadId,
-                    providerThreadId: input.providerThread.id,
-                    runId: input.runId,
-                    refusedBeforePrompt: true,
-                    cause,
-                  }),
-              ),
+              Effect.tapError(() => Effect.sync(() => projector.rollbackTurn(input.runId))),
+              Effect.mapError((cause) => makeTurnStartError(input, cause)),
             );
-          const startEvents = projector.beginTurn({
-            turnInput: input,
-            nativeTurnId: result.turnId,
-            now: turnNow,
-          });
-          yield* emitEvents(startEvents);
+          const confirmEvents = projector.confirmTurnNativeId(result.turnId);
+          yield* emitEvents([...preStartEvents, ...confirmEvents]);
         }),
         resumeTurn: Effect.fn("PikeAdapterV2.resumeTurn")(function* (input) {
           if (pendingModelSwitch !== undefined && projector.state.activeTurn === null) {
-            yield* executeDeferredModelSwitch();
+            yield* executeDeferredModelSwitch().pipe(
+              Effect.mapError((cause) => makeTurnStartError(input, cause)),
+            );
           }
           yield* syncExecutionPolicy(input.runtimePolicy).pipe(
             Effect.andThen(syncMcpServers()),
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterTurnStartError({
-                  driver: PIKE_PROVIDER,
-                  threadId: input.threadId,
-                  providerThreadId: input.providerThread.id,
-                  runId: input.runId,
-                  refusedBeforePrompt: true,
-                  cause,
-                }),
-            ),
+            Effect.mapError((cause) => makeTurnStartError(input, cause)),
           );
           const turnNow = yield* DateTime.now;
-          const result = yield* client.resumeRun().pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterTurnStartError({
-                  driver: PIKE_PROVIDER,
-                  threadId: input.threadId,
-                  providerThreadId: input.providerThread.id,
-                  runId: input.runId,
-                  refusedBeforePrompt: true,
-                  cause,
-                }),
-            ),
-          );
-          const startEvents = projector.beginTurn({
+          const preStartEvents = projector.beginTurn({
             turnInput: input,
-            nativeTurnId: result.turnId,
+            nativeTurnId: undefined,
             now: turnNow,
           });
-          yield* emitEvents(startEvents);
+          const result = yield* client.resumeRun().pipe(
+            Effect.tapError(() => Effect.sync(() => projector.rollbackTurn(input.runId))),
+            Effect.mapError((cause) => makeTurnStartError(input, cause)),
+          );
+          const confirmEvents = projector.confirmTurnNativeId(result.turnId);
+          yield* emitEvents([...preStartEvents, ...confirmEvents]);
         }),
         steerTurn: Effect.fn("PikeAdapterV2.steerTurn")(function* (input) {
           if (input.modelSelection !== undefined) {
             yield* applyLiveSelectionOptions(currentSelection, input.modelSelection, false);
           }
+          const pendingEvent = projector.registerPendingSteer({
+            messageId: input.message.messageId,
+            text: input.message.text,
+            runId: input.runId,
+          });
           yield* client.steerPrompt({ prompt: input.message.text }).pipe(
+            Effect.tapError(() =>
+              Effect.sync(() => projector.rollbackPendingSteer(input.message.messageId)),
+            ),
             Effect.mapError(
               (cause) =>
                 new ProviderAdapter.ProviderAdapterSteerRunError({
@@ -1307,12 +1370,10 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
                 }),
             ),
           );
-          const pendingEvent = projector.registerPendingSteer({
-            messageId: input.message.messageId,
-            text: input.message.text,
-            runId: input.runId,
-          });
-          if (pendingEvent !== undefined) {
+          if (
+            pendingEvent !== undefined &&
+            projector.isPendingSteerActive(input.message.messageId)
+          ) {
             yield* emitEvent(pendingEvent);
           }
         }),
@@ -1327,7 +1388,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
               (cause) =>
                 new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: PIKE_PROVIDER,
-                  detail: cause.message,
+                  detail: "Failed to update Pike session title.",
                   cause,
                 }),
             ),
@@ -1466,35 +1527,3 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
     }),
   } satisfies ProviderAdapter.ProviderAdapterV2["Service"];
 });
-
-export const PikeAdapterV2Driver: ProviderAdapterDriver<PikeSettings, PikeAdapterV2DriverEnv> = {
-  driverKind: PIKE_PROVIDER,
-  configSchema: PikeSettings,
-  defaultConfig: () => DEFAULT_PIKE_SETTINGS,
-  create: Effect.fn("PikeAdapterV2Driver.create")(
-    function* (input: ProviderAdapterDriverCreateInput<PikeSettings>) {
-      const hostEnvironment = yield* HostProcess.Environment;
-      const environment = yield* mergeProviderInstanceEnvironment(
-        input.environment,
-        hostEnvironment,
-      );
-      return yield* makePikeAdapterV2({
-        instanceId: input.instanceId,
-        settings: { ...input.config, enabled: input.enabled },
-        environment,
-      });
-    },
-    (effect, input) =>
-      effect.pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProviderAdapterDriverCreateError({
-              driver: PIKE_PROVIDER,
-              instanceId: input.instanceId,
-              detail: "Failed to create Pike adapter.",
-              cause,
-            }),
-        ),
-      ),
-  ),
-};

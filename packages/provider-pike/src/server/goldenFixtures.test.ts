@@ -14,7 +14,7 @@ import {
 const FIXTURES_DIR = new URL("./__fixtures__", import.meta.url);
 
 describe("PIKE_BIN golden-transcript sync and validation", () => {
-  it.effect("validates all 7 checked-in golden fixtures against provider-pike Effect Schemas", () =>
+  it.live("validates all 7 checked-in golden fixtures against provider-pike Effect Schemas", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
       const fixturesDir = yield* path.fromFileUrl(FIXTURES_DIR);
@@ -31,7 +31,7 @@ describe("PIKE_BIN golden-transcript sync and validation", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("fails with clear error when PIKE_BIN is missing", () =>
+  it.live("fails with clear error when PIKE_BIN is missing", () =>
     Effect.gen(function* () {
       const exit = yield* Effect.exit(
         syncPikeGoldenFixtures({
@@ -47,7 +47,7 @@ describe("PIKE_BIN golden-transcript sync and validation", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect(
+  it.live(
     "sync mode invokes generator with PIKE_BIN and PIKE_UPDATE_GOLDEN=1, validates, and copies verbatim; check mode verifies byte-for-byte parity and detects drift",
     () =>
       Effect.gen(function* () {
@@ -182,7 +182,7 @@ process.exit(0);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("rejects invalid schema frames before overwriting target fixtures", () =>
+  it.live("rejects invalid schema frames before overwriting target fixtures", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;

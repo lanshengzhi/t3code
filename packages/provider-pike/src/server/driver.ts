@@ -158,30 +158,28 @@ export const PikeDriver: ProviderDriver<PikeSettings, PikeDriverEnv> = {
       ),
     );
 
-    const ensureDirectoryWatched = (
+    const ensureDirectoryWatched = Effect.fn("PikeDriver.ensureDirectoryWatched")(function* (
       directory: string,
       allowedBasenames: ReadonlySet<string>,
-    ): Effect.Effect<void> => {
+    ) {
       const normalized = directory.trim();
-      if (normalized.length === 0) return Effect.void;
-      return Effect.gen(function* () {
-        const alreadyWatched = (yield* Ref.get(watcherFibersRef)).has(normalized);
-        if (alreadyWatched) return;
-        const exists = yield* fileSystem.exists(normalized).pipe(Effect.orElseSucceed(() => false));
-        if (!exists) return;
-        const fiber = yield* fileSystem.watch(normalized).pipe(
-          Stream.filter((event) => allowedBasenames.has(pathService.basename(event.path))),
-          Stream.runForEach(() => Queue.offer(watchTriggersQueue, undefined).pipe(Effect.asVoid)),
-          Effect.ignoreCause({ log: true }),
-          Effect.forkIn(scope),
-        );
-        yield* Ref.update(watcherFibersRef, (current) => {
-          const next = new Map(current);
-          next.set(normalized, fiber);
-          return next;
-        });
+      if (normalized.length === 0) return;
+      const alreadyWatched = (yield* Ref.get(watcherFibersRef)).has(normalized);
+      if (alreadyWatched) return;
+      const exists = yield* fileSystem.exists(normalized).pipe(Effect.orElseSucceed(() => false));
+      if (!exists) return;
+      const fiber = yield* fileSystem.watch(normalized).pipe(
+        Stream.filter((event) => allowedBasenames.has(pathService.basename(event.path))),
+        Stream.runForEach(() => Queue.offer(watchTriggersQueue, undefined).pipe(Effect.asVoid)),
+        Effect.ignoreCause({ log: true }),
+        Effect.forkIn(scope),
+      );
+      yield* Ref.update(watcherFibersRef, (current) => {
+        const next = new Map(current);
+        next.set(normalized, fiber);
+        return next;
       });
-    };
+    });
 
     const syncWatchersFromProbe = (probe: PikeProbeResultWire | undefined): Effect.Effect<void> => {
       if (!effectiveConfig.enabled || probe === undefined) return Effect.void;
@@ -275,67 +273,67 @@ export const PikeDriver: ProviderDriver<PikeSettings, PikeDriverEnv> = {
       );
     });
 
-    const snapshotForCwd = (
+    const snapshotForCwd = Effect.fn("PikeDriver.snapshotForCwd")(function* (
       workspaceCwd: string,
-    ): Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError> =>
-      !effectiveConfig.enabled
-        ? snapshot.getSnapshot
-        : Effect.gen(function* () {
-            yield* Ref.update(trackedCwdsRef, (current) => {
-              if (current.has(workspaceCwd)) return current;
-              const next = new Set(current);
-              next.add(workspaceCwd);
-              return next;
-            });
-            yield* fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(Effect.ignore);
-            const activeDaemonSocketPath = yield* daemonSupervisor.runningSocketPath;
-            const [machineSnapshot, workspace] = yield* Effect.all([
-              snapshot.getSnapshot,
-              runPikeWorkspaceSnapshot({
-                settings: effectiveConfig,
-                environment: processEnv,
-                probeCwd,
-                cwd: workspaceCwd,
-                ...(activeDaemonSocketPath !== undefined
-                  ? { daemonSocketPathOverride: activeDaemonSocketPath }
-                  : {}),
-              }).pipe(
-                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderDriverError({
-                      driver: DRIVER_KIND,
-                      instanceId,
-                      detail: `Failed to inspect Pike workspace '${workspaceCwd}'.`,
-                      cause,
-                    }),
-                ),
-              ),
-            ]);
-            const machineProbe = yield* Ref.get(lastProbeRef);
-            const fallbackMachineProbe = machineProbe ?? {
-              default_codemode: workspace.default_codemode,
-              default_thinking: undefined,
-              cache_retention: "short",
-              default_model: workspace.default_model,
-              enabled_models: workspace.enabled_models,
-            };
-            const overlay = buildPikeWorkspaceOverlay(
-              fallbackMachineProbe,
-              machineSnapshot.models,
-              workspace,
-              effectiveConfig,
-            );
-            return {
-              ...machineSnapshot,
-              skills: overlay.skills,
-              slashCommands: overlay.slashCommands,
-              slashCommandsPending: false,
-              ...(overlay.workspaceModels !== undefined
-                ? { workspaceModels: overlay.workspaceModels }
-                : {}),
-            } satisfies ProviderWorkspaceSnapshot;
-          });
+    ): Effect.fn.Return<ProviderWorkspaceSnapshot, ProviderDriverError> {
+      if (!effectiveConfig.enabled) {
+        return yield* snapshot.getSnapshot;
+      }
+      yield* Ref.update(trackedCwdsRef, (current) => {
+        if (current.has(workspaceCwd)) return current;
+        const next = new Set(current);
+        next.add(workspaceCwd);
+        return next;
+      });
+      yield* fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(Effect.ignore);
+      const activeDaemonSocketPath = yield* daemonSupervisor.runningSocketPath;
+      const [machineSnapshot, workspace] = yield* Effect.all([
+        snapshot.getSnapshot,
+        runPikeWorkspaceSnapshot({
+          settings: effectiveConfig,
+          environment: processEnv,
+          probeCwd,
+          cwd: workspaceCwd,
+          ...(activeDaemonSocketPath !== undefined
+            ? { daemonSocketPathOverride: activeDaemonSocketPath }
+            : {}),
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.mapError(
+            (cause) =>
+              new ProviderDriverError({
+                driver: DRIVER_KIND,
+                instanceId,
+                detail: `Failed to inspect Pike workspace '${workspaceCwd}'.`,
+                cause,
+              }),
+          ),
+        ),
+      ]);
+      const machineProbe = yield* Ref.get(lastProbeRef);
+      const fallbackMachineProbe = machineProbe ?? {
+        default_codemode: workspace.default_codemode,
+        default_thinking: undefined,
+        cache_retention: "short",
+        default_model: workspace.default_model,
+        enabled_models: workspace.enabled_models,
+      };
+      const overlay = buildPikeWorkspaceOverlay(
+        fallbackMachineProbe,
+        machineSnapshot.models,
+        workspace,
+        effectiveConfig,
+      );
+      return {
+        ...machineSnapshot,
+        skills: overlay.skills,
+        slashCommands: overlay.slashCommands,
+        slashCommandsPending: false,
+        ...(overlay.workspaceModels !== undefined
+          ? { workspaceModels: overlay.workspaceModels }
+          : {}),
+      } satisfies ProviderWorkspaceSnapshot;
+    });
 
     return {
       instanceId,

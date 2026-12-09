@@ -3,7 +3,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import {
   decodePikeInboundFrame,
@@ -220,7 +221,7 @@ export const validatePikeGoldenFixturesDir = Effect.fn("validatePikeGoldenFixtur
       Effect.mapError(
         (cause) =>
           new PikeGoldenFixtureError({
-            detail: `Failed checking fixture ${filePath}: ${String(cause)}`,
+            detail: `Failed checking fixture ${file}.`,
             cause,
           }),
       ),
@@ -235,7 +236,7 @@ export const validatePikeGoldenFixturesDir = Effect.fn("validatePikeGoldenFixtur
       Effect.mapError(
         (cause) =>
           new PikeGoldenFixtureError({
-            detail: `Failed reading fixture ${filePath}: ${String(cause)}`,
+            detail: `Failed reading fixture ${file}.`,
             cause,
           }),
       ),
@@ -245,7 +246,7 @@ export const validatePikeGoldenFixturesDir = Effect.fn("validatePikeGoldenFixtur
       try: () => validateFixtureContent(file, raw),
       catch: (cause) =>
         new PikeGoldenFixtureError({
-          detail: cause instanceof Error ? cause.message : String(cause),
+          detail: `Golden fixture ${file} failed schema validation.`,
           cause,
         }),
     });
@@ -323,16 +324,15 @@ const runCommandCaptured = Effect.fn("runCommandCaptured")(function* (input: {
     Effect.mapError(
       (cause) =>
         new PikeGoldenFixtureError({
-          detail: `Failed executing ${input.label}: ${String(cause)}`,
+          detail: `Failed executing ${input.label}.`,
           cause,
         }),
     ),
   );
 
   if (exitCode !== 0) {
-    const details = [stdout.trim(), stderr.trim()].filter((part) => part.length > 0).join("\n");
     return yield* new PikeGoldenFixtureError({
-      detail: `${input.label} failed with exit code ${exitCode}${details ? `:\n${details}` : ""}`,
+      detail: `${input.label} failed with exit code ${exitCode}.`,
     });
   }
 
@@ -452,7 +452,7 @@ export const syncPikeGoldenFixtures = Effect.fn("syncPikeGoldenFixtures")(functi
       Effect.mapError(
         (cause) =>
           new PikeGoldenFixtureError({
-            detail: `Failed creating target fixtures directory ${targetFixturesDir}: ${String(cause)}`,
+            detail: `Failed creating target fixtures directory ${targetFixturesDir}.`,
             cause,
           }),
       ),
@@ -462,7 +462,7 @@ export const syncPikeGoldenFixtures = Effect.fn("syncPikeGoldenFixtures")(functi
         Effect.mapError(
           (cause) =>
             new PikeGoldenFixtureError({
-              detail: `Failed reading source fixture ${file}: ${String(cause)}`,
+              detail: `Failed reading source fixture ${file}.`,
               cause,
             }),
         ),
@@ -471,7 +471,7 @@ export const syncPikeGoldenFixtures = Effect.fn("syncPikeGoldenFixtures")(functi
         Effect.mapError(
           (cause) =>
             new PikeGoldenFixtureError({
-              detail: `Failed writing target fixture ${file}: ${String(cause)}`,
+              detail: `Failed writing target fixture ${file}.`,
               cause,
             }),
         ),
@@ -495,7 +495,7 @@ export const syncPikeGoldenFixtures = Effect.fn("syncPikeGoldenFixtures")(functi
         Effect.mapError(
           (cause) =>
             new PikeGoldenFixtureError({
-              detail: `Failed reading ${file} for parity comparison: ${String(cause)}`,
+              detail: `Failed reading ${file} for parity comparison.`,
               cause,
             }),
         ),

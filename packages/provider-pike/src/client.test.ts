@@ -1,21 +1,11 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
-import { pikeClient } from "./client.ts";
 import { PikeSettings } from "./settings.ts";
 
 const decodePikeSettings = Schema.decodeSync(PikeSettings);
 
-describe("pikeClient & PikeSettings", () => {
-  it("defines the browser-safe Pike client metadata and icon", () => {
-    assert.strictEqual(pikeClient.driverKind, "pike");
-    assert.strictEqual(pikeClient.label, "Pike");
-    assert.strictEqual(pikeClient.settingsSchema, PikeSettings);
-    assert.isDefined(pikeClient.icon);
-    assert.isAtLeast(pikeClient.icon!.paths.length, 1);
-    assert.strictEqual(pikeClient.icon!.viewBox, "0 0 24 24");
-  });
-
+describe("PikeSettings schema", () => {
   it("decodes PikeSettings defaults matching ADR-0008", () => {
     const defaults = decodePikeSettings({});
     assert.deepStrictEqual(defaults, {
@@ -44,5 +34,11 @@ describe("pikeClient & PikeSettings", () => {
     assert.strictEqual(decoded.promptCacheScope, "session");
     assert.strictEqual(decoded.defaultCodemode, "only");
     assert.strictEqual(decoded.projectTrustPolicy, "never");
+  });
+
+  it("rejects invalid projectTrustPolicy and defaultCodemode values", () => {
+    const decodeUnknownPikeSettings = Schema.decodeUnknownSync(PikeSettings);
+    assert.throws(() => decodeUnknownPikeSettings({ projectTrustPolicy: "auto" }));
+    assert.throws(() => decodeUnknownPikeSettings({ defaultCodemode: "always" }));
   });
 });
