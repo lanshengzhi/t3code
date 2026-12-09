@@ -23105,5 +23105,20 @@
   "b04d07a7e53f477b": "Das OpenRouter-Modell, das dein Diktat transkribiert.",
   "e7099a2abf7a2773": "tts text to speech sprachausgabe vorlesen sprechen stimme wiedergabe Grok OpenRouter ElevenLabs",
   "9cbfb8fc9be6b579": ["Pull Requests ", ["references"], " werden beobachtet"],
-  "8aa9ad39cfb09049": "Das Relay begrenzt Agentenaktivitäts-Updates von dieser Umgebung."
+  "8aa9ad39cfb09049": "Das Relay begrenzt Agentenaktivitäts-Updates von dieser Umgebung.",
+  "f8ec30ecf3256b1f": "Daemon-Socket-Pfad",
+  "62953dd321a7b5ce": "Prompt-Cache-Bereich",
+  "18224819c56b7c29": "Standard-Codemode",
+  "64fba7c6c1a7778f": "Projektvertrauensrichtlinie",
+  "3071e2611b7fe314": "Pfad zur Pike-Coding-Agent-Binärdatei.",
+  "924086fc8cc7aeb4": "Leer lassen, damit T3 Code einen privaten Pike-Daemon verwaltet.",
+  "a4f80a889b945614": "Steuert den Prompt-Cache-Routing-Bereich von Pike. Mit „Pike-Konfiguration verwenden“ wird config.json übernommen.",
+  "188f1cf8143e5afa": "Standard-Skriptausführungsmodus für neue Pike-Threads.",
+  "07dd2c42d2f3abc9": "Wie T3 Code projektlokale .pike/-Konfiguration anwendet, ohne trust.json zu ändern.",
+  "a0df5c9d95514657": "Pike-Konfiguration verwenden",
+  "b447d6cc43e835b5": "Ein",
+  "e86c6be419f326bf": "Nur",
+  "7717c1c41b70bd3b": "Pike-Vertrauen respektieren",
+  "3d06fd62b7f0770c": "Immer vertrauen",
+  "a5e1e0a0485fd462": "Nie vertrauen"
 }
