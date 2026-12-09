@@ -224,8 +224,8 @@ const AssistantReasoningDeltaPatch = Schema.Struct({
 const AssistantToolCallDeltaPatch = Schema.Struct({
   kind: Schema.Literal("assistant_tool_call_delta"),
   index: Schema.Number,
-  id: Schema.String,
-  name: Schema.String,
+  id: Schema.optional(Schema.String),
+  name: Schema.optional(Schema.String),
   arguments_delta: Schema.String,
 });
 

@@ -216,7 +216,7 @@ function mapBilledUsageToTurnTokenUsage(
 
 interface StreamingToolState {
   readonly toolCallId: string;
-  readonly toolName: string;
+  toolName: string;
   argumentsJson: string;
   output: string;
   readonly itemId: TurnItemId;
@@ -263,6 +263,7 @@ export interface ActivePikeTurnContext {
     text: string;
   } | null;
   readonly tools: Map<string, StreamingToolState>;
+  readonly toolCallIdByIndex: Map<number, string>;
   readonly pendingSteers: Array<PendingSteerEntry>;
   latestContextOccupancy: PikeContextOccupancyWire | undefined;
   latestBilledUsage: PikeTurnBilledUsageWire | undefined;
@@ -756,6 +757,7 @@ export class PikeTurnProjector {
       activeReasoning: null,
       activeAssistant: null,
       tools: new Map(),
+      toolCallIdByIndex: new Map(),
       pendingSteers: [],
       latestContextOccupancy: undefined,
       latestBilledUsage: undefined,
@@ -970,8 +972,14 @@ export class PikeTurnProjector {
 
       case "assistant_tool_call_delta": {
         const turn = this.state.activeTurn;
-        if (turn === null || patch.id.trim().length === 0) return [];
-        const toolCallId = patch.id.trim();
+        if (turn === null) return [];
+        const explicitId = patch.id?.trim() ?? "";
+        const toolCallId =
+          explicitId.length > 0 ? explicitId : (turn.toolCallIdByIndex.get(patch.index) ?? "");
+        if (toolCallId.length === 0) return [];
+        if (explicitId.length > 0) {
+          turn.toolCallIdByIndex.set(patch.index, explicitId);
+        }
         let state = turn.tools.get(toolCallId);
         const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
         if (state === undefined) {
@@ -987,7 +995,7 @@ export class PikeTurnProjector {
           turn.nextOrdinal += 1;
           state = {
             toolCallId,
-            toolName: patch.name.trim() || "tool",
+            toolName: patch.name?.trim() || "tool",
             argumentsJson: patch.arguments_delta,
             output: "",
             itemId,
@@ -1001,6 +1009,13 @@ export class PikeTurnProjector {
             this.makeNodeEvent(turn, nodeId, "tool_call", "running", toolCallId, now, null),
           );
         } else {
+          if (
+            patch.name !== undefined &&
+            patch.name.trim().length > 0 &&
+            state.toolName === "tool"
+          ) {
+            state.toolName = patch.name.trim();
+          }
           state.argumentsJson += patch.arguments_delta;
         }
         events.push(this.makeToolItemEvent(turn, state, "running", now, null));
@@ -1230,6 +1245,7 @@ export class PikeTurnProjector {
               this.makeAssistantItemEvent(turn, snapshotAssistant, "completed", false, now, now),
             );
           }
+          turn.toolCallIdByIndex.clear();
           turn.stepIndex += 1;
         }
         return events;
