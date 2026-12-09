@@ -114,7 +114,7 @@ export const checkPikeProviderStatus = Effect.fn("PikeStatus.checkProviderStatus
   environment: NodeJS.ProcessEnv,
   probeCwd: string,
   compatibility: ProviderCompatibilityLookup = noCompatibilityPolicy,
-  options?: { readonly refresh?: boolean },
+  options?: { readonly refresh?: boolean; readonly daemonSocketPathOverride?: string },
 ): Effect.fn.Return<PikeStatusProbeOutcome, never, ChildProcessSpawner.ChildProcessSpawner> {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const customOnlyModels = providerModelsFromSettings(
@@ -149,6 +149,9 @@ export const checkPikeProviderStatus = Effect.fn("PikeStatus.checkProviderStatus
       environment,
       probeCwd,
       ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
+      ...(options?.daemonSocketPathOverride !== undefined
+        ? { daemonSocketPathOverride: options.daemonSocketPathOverride }
+        : {}),
     }),
   );
 

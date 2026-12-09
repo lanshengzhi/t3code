@@ -152,6 +152,7 @@ export const runPikeProbe = Effect.fn("PikeProbeClient.runPikeProbe")(function* 
   readonly probeCwd: string;
   readonly refresh?: boolean;
   readonly cwd?: string;
+  readonly daemonSocketPathOverride?: string;
 }): Effect.fn.Return<
   PikeProbeResultWire,
   PikeProbeFailure,
@@ -162,7 +163,8 @@ export const runPikeProbe = Effect.fn("PikeProbeClient.runPikeProbe")(function* 
     input.refresh ? REFRESH_PROBE_TIMEOUT_MS : DEFAULT_PROBE_TIMEOUT_MS,
     input.environment,
   );
-  const socketPath = input.settings.daemonSocketPath.trim();
+  const socketPath =
+    input.daemonSocketPathOverride?.trim() || input.settings.daemonSocketPath.trim();
   if (socketPath.length > 0) {
     const params: Record<string, unknown> = {};
     if (input.refresh) params.refresh = true;
@@ -241,6 +243,7 @@ export const runPikeWorkspaceSnapshot = Effect.fn("PikeProbeClient.runPikeWorksp
     readonly probeCwd: string;
     readonly cwd: string;
     readonly refresh?: boolean;
+    readonly daemonSocketPathOverride?: string;
   }): Effect.fn.Return<
     PikeProbeWorkspaceWire,
     PikeProbeFailure,
@@ -251,7 +254,8 @@ export const runPikeWorkspaceSnapshot = Effect.fn("PikeProbeClient.runPikeWorksp
       input.refresh ? REFRESH_PROBE_TIMEOUT_MS : DEFAULT_PROBE_TIMEOUT_MS,
       input.environment,
     );
-    const socketPath = input.settings.daemonSocketPath.trim();
+    const socketPath =
+      input.daemonSocketPathOverride?.trim() || input.settings.daemonSocketPath.trim();
     if (socketPath.length > 0) {
       const trustOverride = resolveProjectTrustOverride(input.settings.projectTrustPolicy);
       const params: Record<string, unknown> = { cwd: input.cwd };
