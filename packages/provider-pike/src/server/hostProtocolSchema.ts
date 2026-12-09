@@ -612,7 +612,6 @@ export interface PikeSessionSpecWire {
   readonly host_instructions?: string;
   readonly host_system_suffix?: string;
   readonly shell_env?: PikeShellEnvSpecWire;
-  readonly async_mcp_startup?: boolean;
   readonly history_projection?: PikeHistoryProjection;
 }
 

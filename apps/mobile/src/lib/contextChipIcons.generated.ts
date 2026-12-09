@@ -62,6 +62,10 @@ export const PROVIDER_CHIP_ICONS: Readonly<
     source: require("../../assets/context-chip-icons/provider-pi.png"),
     tintsIcon: true,
   },
+  pike: {
+    source: require("../../assets/context-chip-icons/provider-pike.png"),
+    tintsIcon: true,
+  },
   antigravity: {
     source: require("../../assets/antigravity.png"),
     tintsIcon: false,

@@ -34,7 +34,6 @@ import {
 } from "@t3tools/provider-testing/replayTranscript";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -43,10 +42,9 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import * as TestClock from "effect/testing/TestClock";
 
 import { PikeSettings } from "../settings.ts";
-import { PikeAdapterV2Driver, PikeMcpAuthRefreshError, makePikeAdapterV2 } from "./adapter.ts";
+import { PikeMcpAuthRefreshError, makePikeAdapterV2 } from "./adapter.ts";
 
 const decodePikeSettings = Schema.decodeSync(PikeSettings);
 const PIKE_INSTANCE_ID = ProviderInstanceId.make("pike");
@@ -205,7 +203,7 @@ function collectUntilTerminal(
 }
 
 describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
-  it.effect(
+  it.live(
     "maps RuntimeModes + extraRoots onto Pike ExecutionPolicySpec and hot-switches via set_execution_policy without restarting",
     () =>
       Effect.gen(function* () {
@@ -335,12 +333,10 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
             }),
         );
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
         });
 
         const capabilities = yield* adapter.getCapabilities();
@@ -523,7 +519,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
       }).pipe(Effect.provide(makeTestLayer())),
   );
 
-  it.effect(
+  it.live(
     "replays verbatim golden fixture 02 (approvals, decline+feedback, MCP elicitation, and interaction_cancelled on interrupt)",
     () =>
       Effect.gen(function* () {
@@ -677,12 +673,10 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
             }),
         );
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
         });
 
         const selection: ModelSelection = {
@@ -835,7 +829,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
       }).pipe(Effect.provide(makeTestLayer())),
   );
 
-  it.effect(
+  it.live(
     "bridges deferred tool_call, nested codemode approvals, accept_for_session, cancel, T3 pushHooks elicitation, and disconnect settlement",
     () =>
       Effect.gen(function* () {
@@ -919,12 +913,10 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
             }),
         );
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
         });
 
         // Adapter must register showsApprovalRequests for its instanceId
@@ -1207,7 +1199,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
       }).pipe(Effect.provide(makeTestLayer())),
   );
 
-  it.effect(
+  it.live(
     "injects ephemeral t3-code + user HTTP/stdio MCP servers, host instructions, and shell_env strictly in memory and incrementally reconciles changes",
     () =>
       Effect.gen(function* () {
@@ -1361,12 +1353,10 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
             }),
         );
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
         });
 
         // Honest M1 subagent advertisement
@@ -1568,7 +1558,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
       }).pipe(Effect.provide(makeTestLayer())),
   );
 
-  it.effect(
+  it.live(
     "replays verbatim golden fixture 04 (401 mcp_auth_refresh retry + reconcile_mcp_servers) and handles refresh timeout/failure gracefully",
     () =>
       Effect.gen(function* () {
@@ -1720,12 +1710,10 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
             }),
         );
 
-        const adapter = yield* PikeAdapterV2Driver.create({
+        const adapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
         });
 
         const selection: ModelSelection = {
@@ -1924,7 +1912,6 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         );
 
         yield* Deferred.await(slowRefreshStarted);
-        yield* TestClock.adjust(Duration.millis(100));
         yield* Deferred.await(twoResponsesDone);
 
         const timeoutResp = failResponses.find((r) => r.id === "hr_timeout");
@@ -1946,7 +1933,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
       }).pipe(Effect.provide(makeTestLayer())),
   );
 
-  it.effect(
+  it.live(
     "emits non-blocking warning system_notice once for undecided workspaces with .pike/ resources and honors projectTrustPolicy strictly in memory",
     () =>
       Effect.gen(function* () {
@@ -2102,17 +2089,15 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           cwd: workspace,
         });
 
-        // 1. respect_pike on undecided workspace -> omits project_trust_override and emits warning notice once
-        const respectAdapter = yield* PikeAdapterV2Driver.create({
+        // 1. respect_pike on undecided workspace -> omits project_trust_override and emits warning notice immediately on attach (before any turn)
+        const respectAdapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({
+          settings: decodePikeSettings({
             enabled: true,
             daemonSocketPath: socketPath,
             projectTrustPolicy: "respect_pike",
           }),
+          environment: {},
         });
         const respectRuntime = yield* respectAdapter.openSession({
           threadId: THREAD_ID,
@@ -2126,12 +2111,28 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           Effect.ignore,
           Effect.forkScoped,
         );
+        const noticeItem = yield* Queue.take(eq1);
+        assert.strictEqual(noticeItem.type, "turn_item.updated");
+        if (noticeItem.type === "turn_item.updated") {
+          assert.strictEqual(noticeItem.sessionScoped, true);
+          assert.strictEqual(noticeItem.turnItem.runId, null);
+          assert.strictEqual(noticeItem.turnItem.nodeId, null);
+          assert.strictEqual(noticeItem.turnItem.type, "system_notice");
+          if (noticeItem.turnItem.type === "system_notice") {
+            assert.strictEqual(noticeItem.turnItem.level, "warning");
+            assert.include(noticeItem.turnItem.message, ".pike/config.json");
+            assert.include(noticeItem.turnItem.message, ".pike/mcp.json");
+            assert.include(noticeItem.turnItem.message, ".pike/SYSTEM.md");
+          }
+        }
+
         const pt1 = yield* respectRuntime.ensureThread({
           threadId: THREAD_ID,
           modelSelection: selection,
           runtimePolicy: policy,
         });
 
+        // Turn 1 on same undecided workspace -> no duplicate warning notice
         yield* respectRuntime.startTurn(
           makeTurnInput({
             appThread: makeAppThread(workspace, selection),
@@ -2143,20 +2144,12 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           }),
         );
         const t1Events = yield* collectUntilTerminal(eq1);
-        const notices1 = t1Events.filter(
-          (e) => e.type === "turn_item.updated" && e.turnItem.type === "system_notice",
+        assert.strictEqual(
+          t1Events.filter(
+            (e) => e.type === "turn_item.updated" && e.turnItem.type === "system_notice",
+          ).length,
+          0,
         );
-        assert.strictEqual(notices1.length, 1);
-        const noticeItem = notices1[0]!;
-        if (
-          noticeItem.type === "turn_item.updated" &&
-          noticeItem.turnItem.type === "system_notice"
-        ) {
-          assert.strictEqual(noticeItem.turnItem.level, "warning");
-          assert.include(noticeItem.turnItem.message, ".pike/config.json");
-          assert.include(noticeItem.turnItem.message, ".pike/mcp.json");
-          assert.include(noticeItem.turnItem.message, ".pike/SYSTEM.md");
-        }
 
         // Turn 2 on same undecided workspace -> no duplicate warning notice
         yield* respectRuntime.startTurn(
@@ -2179,16 +2172,14 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         yield* Fiber.interrupt(df1);
 
         // 2. always -> project_trust_override: true, no undecided warning notice
-        const alwaysAdapter = yield* PikeAdapterV2Driver.create({
+        const alwaysAdapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({
+          settings: decodePikeSettings({
             enabled: true,
             daemonSocketPath: socketPath,
             projectTrustPolicy: "always",
           }),
+          environment: {},
         });
         const alwaysRuntime = yield* alwaysAdapter.openSession({
           threadId: THREAD_ID,
@@ -2227,16 +2218,14 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         yield* Fiber.interrupt(df2);
 
         // 3. never -> project_trust_override: false, no undecided warning notice
-        const neverAdapter = yield* PikeAdapterV2Driver.create({
+        const neverAdapter = yield* makePikeAdapterV2({
           instanceId: PIKE_INSTANCE_ID,
-          displayName: "Pike",
-          environment: [],
-          enabled: true,
-          config: decodePikeSettings({
+          settings: decodePikeSettings({
             enabled: true,
             daemonSocketPath: socketPath,
             projectTrustPolicy: "never",
           }),
+          environment: {},
         });
         const neverRuntime = yield* neverAdapter.openSession({
           threadId: THREAD_ID,

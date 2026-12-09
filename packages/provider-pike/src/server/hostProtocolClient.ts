@@ -43,7 +43,6 @@ export class PikeHostProtocolError extends Schema.TaggedError<
   command: Schema.String,
   detail: Schema.String,
   errorCode: Schema.optional(Schema.String),
-  data: Schema.optional(Schema.Unknown),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
@@ -140,20 +139,6 @@ export interface PikeHostProtocolClient {
   readonly close: Effect.Effect<void>;
 }
 
-function makeProtocolError(
-  command: string,
-  detail: string,
-  extra?: { readonly errorCode?: string; readonly data?: unknown; readonly cause?: unknown },
-): PikeHostProtocolError {
-  return new PikeHostProtocolError({
-    command,
-    detail,
-    ...(extra?.errorCode !== undefined ? { errorCode: extra.errorCode } : {}),
-    ...(extra?.data !== undefined ? { data: extra.data } : {}),
-    ...(extra?.cause !== undefined ? { cause: extra.cause } : {}),
-  });
-}
-
 function validateProtocolVersion(
   command: string,
   pikeVersion: string,
@@ -161,14 +146,11 @@ function validateProtocolVersion(
 ): Effect.Effect<void, PikeHostProtocolError> {
   if (protocolVersion !== PIKE_HOST_PROTOCOL_VERSION) {
     return Effect.fail(
-      makeProtocolError(
+      new PikeHostProtocolError({
         command,
-        `Pike ${pikeVersion || "binary"} reported unsupported host protocol version ${protocolVersion} (expected ${PIKE_HOST_PROTOCOL_VERSION}). Update Pike or T3 Code.`,
-        {
-          errorCode: "protocol_error",
-          data: { pike_version: pikeVersion, protocol_version: protocolVersion },
-        },
-      ),
+        detail: `Pike ${pikeVersion || "binary"} reported unsupported host protocol version ${protocolVersion} (expected ${PIKE_HOST_PROTOCOL_VERSION}). Update Pike or T3 Code.`,
+        errorCode: "protocol_error",
+      }),
     );
   }
   return Effect.void;
@@ -195,11 +177,12 @@ const connectPikeUnixTransport = Effect.fn("PikeHostProtocol.connectUnixTranspor
         conn.destroy();
         resume(
           Effect.fail(
-            makeProtocolError(
-              "connect",
-              `Could not connect to Pike daemon socket '${input.socketPath}': ${cause.message}`,
-              { errorCode: "io_error", cause },
-            ),
+            new PikeHostProtocolError({
+              command: "connect",
+              detail: `Could not connect to Pike daemon socket '${input.socketPath}'.`,
+              errorCode: "io_error",
+              cause,
+            }),
           ),
         );
       };
@@ -216,11 +199,11 @@ const connectPikeUnixTransport = Effect.fn("PikeHostProtocol.connectUnixTranspor
         duration: input.connectTimeoutMs ?? 5_000,
         orElse: () =>
           Effect.fail(
-            makeProtocolError(
-              "connect",
-              `Timed out connecting to Pike daemon socket '${input.socketPath}'.`,
-              { errorCode: "timeout" },
-            ),
+            new PikeHostProtocolError({
+              command: "connect",
+              detail: `Timed out connecting to Pike daemon socket '${input.socketPath}'.`,
+              errorCode: "timeout",
+            }),
           ),
       }),
     );
@@ -252,7 +235,9 @@ const connectPikeUnixTransport = Effect.fn("PikeHostProtocol.connectUnixTranspor
 
     socket.on("error", (cause: Error) => {
       finishQueue(
-        makeProtocolError("transport", `Pike socket error: ${cause.message}`, {
+        new PikeHostProtocolError({
+          command: "transport",
+          detail: "Pike socket transport error.",
           errorCode: "io_error",
           cause,
         }),
@@ -282,7 +267,11 @@ const connectPikeUnixTransport = Effect.fn("PikeHostProtocol.connectUnixTranspor
         if (socket.destroyed || !socket.writable) {
           resume(
             Effect.fail(
-              makeProtocolError("write", "Pike socket is closed.", { errorCode: "io_error" }),
+              new PikeHostProtocolError({
+                command: "write",
+                detail: "Pike socket is closed.",
+                errorCode: "io_error",
+              }),
             ),
           );
           return;
@@ -291,7 +280,9 @@ const connectPikeUnixTransport = Effect.fn("PikeHostProtocol.connectUnixTranspor
           if (err) {
             resume(
               Effect.fail(
-                makeProtocolError("write", `Failed to write to Pike socket: ${err.message}`, {
+                new PikeHostProtocolError({
+                  command: "write",
+                  detail: "Failed to write to Pike socket.",
                   errorCode: "io_error",
                   cause: err,
                 }),
@@ -358,11 +349,11 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
   const endClientCleanly = () => {
     if (closedFlag) return;
     closedFlag = true;
-    const closedError = makeProtocolError(
-      "transport",
-      "Pike Host Protocol connection closed before response arrived.",
-      { errorCode: "io_error" },
-    );
+    const closedError = new PikeHostProtocolError({
+      command: "transport",
+      detail: "Pike Host Protocol connection closed before response arrived.",
+      errorCode: "io_error",
+    });
     failAllPending(closedError);
     Queue.endUnsafe(eventQueue);
     Deferred.doneUnsafe(closed, Exit.void);
@@ -376,7 +367,9 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
         parsed = decodeJsonLine(rawLine);
       } catch (cause) {
         failClient(
-          makeProtocolError("parse", "Pike emitted invalid JSON line.", {
+          new PikeHostProtocolError({
+            command: "parse",
+            detail: "Pike emitted invalid JSON line.",
             errorCode: "protocol_error",
             cause,
           }),
@@ -389,11 +382,12 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
         frame = decodePikeInboundFrame(parsed);
       } catch (cause) {
         failClient(
-          makeProtocolError(
-            "decode",
-            `Pike emitted invalid Host Protocol frame: ${cause instanceof Error ? cause.message : String(cause)}`,
-            { errorCode: "protocol_error", cause },
-          ),
+          new PikeHostProtocolError({
+            command: "decode",
+            detail: "Pike emitted invalid Host Protocol frame.",
+            errorCode: "protocol_error",
+            cause,
+          }),
         );
         return;
       }
@@ -410,9 +404,10 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
           Deferred.doneUnsafe(
             pending.deferred,
             Exit.fail(
-              makeProtocolError(frame.command, frame.error, {
+              new PikeHostProtocolError({
+                command: frame.command,
+                detail: frame.error.slice(0, 500),
                 ...(frame.error_code !== undefined ? { errorCode: frame.error_code } : {}),
-                ...(frame.data !== undefined ? { data: frame.data } : {}),
               }),
             ),
           );
@@ -434,11 +429,11 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
       if (frame.type === "event" && frame.event === "patch") {
         if (lastRevision !== undefined && frame.revision !== lastRevision + 1) {
           failClient(
-            makeProtocolError(
-              "patch",
-              `Out-of-order ReadModelPatch revision ${frame.revision} (expected ${lastRevision + 1}).`,
-              { errorCode: "protocol_error" },
-            ),
+            new PikeHostProtocolError({
+              command: "patch",
+              detail: `Out-of-order ReadModelPatch revision ${frame.revision} (expected ${lastRevision + 1}).`,
+              errorCode: "protocol_error",
+            }),
           );
           return;
         }
@@ -459,7 +454,9 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
           .find((value): value is PikeHostProtocolError => value !== undefined);
         failClient(
           err ??
-            makeProtocolError("transport", "Pike Host Protocol reader failed.", {
+            new PikeHostProtocolError({
+              command: "transport",
+              detail: "Pike Host Protocol reader failed.",
               errorCode: "io_error",
               cause,
             }),
@@ -486,7 +483,9 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   ) {
     if (closedFlag) {
-      return yield* makeProtocolError(command, "Pike Host Protocol client is closed.", {
+      return yield* new PikeHostProtocolError({
+        command,
+        detail: "Pike Host Protocol client is closed.",
         errorCode: "io_error",
       });
     }
@@ -515,11 +514,11 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
         orElse: () => {
           pendingRequests.delete(id);
           return Effect.fail(
-            makeProtocolError(
+            new PikeHostProtocolError({
               command,
-              `Timed out waiting for Pike '${command}' response after ${timeoutMs} ms.`,
-              { errorCode: "timeout" },
-            ),
+              detail: `Timed out waiting for Pike '${command}' response after ${timeoutMs} ms.`,
+              errorCode: "timeout",
+            }),
           );
         },
       }),
@@ -540,11 +539,11 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
         duration: timeoutMs,
         orElse: () =>
           Effect.fail(
-            makeProtocolError(
+            new PikeHostProtocolError({
               command,
-              `Timed out waiting for initial ReadModel snapshot after ${timeoutMs} ms.`,
-              { errorCode: "timeout" },
-            ),
+              detail: `Timed out waiting for initial ReadModel snapshot after ${timeoutMs} ms.`,
+              errorCode: "timeout",
+            }),
           ),
       }),
     );
@@ -557,11 +556,12 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
     Effect.try({
       try: () => decoder(raw),
       catch: (cause) =>
-        makeProtocolError(
+        new PikeHostProtocolError({
           command,
-          `Failed to decode Pike '${command}' response: ${cause instanceof Error ? cause.message : String(cause)}`,
-          { errorCode: "protocol_error", cause, data: raw },
-        ),
+          detail: `Failed to decode Pike '${command}' response.`,
+          errorCode: "protocol_error",
+          cause,
+        }),
     });
 
   return {

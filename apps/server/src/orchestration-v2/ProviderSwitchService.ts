@@ -111,6 +111,12 @@ export const layer: Layer.Layer<
                     current,
                     target: targetModelSelection,
                     sessionCapabilities: negotiatedCapabilities,
+                    threadId: projection.thread.id,
+                    hasPriorTurns: projection.providerThreads.some(
+                      (thread) =>
+                        thread.providerInstanceId === current.instanceId &&
+                        (thread.firstRunOrdinal !== null || thread.lastRunOrdinal !== null),
+                    ),
                   })
               : undefined;
           // A selection change keeps the thread where it is. A shared session's cwd is the
