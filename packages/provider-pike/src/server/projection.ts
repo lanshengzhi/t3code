@@ -1,0 +1,1367 @@
+import {
+  PositiveInt,
+  type MessageId,
+  type NodeId,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2ProviderFailure,
+  type OrchestrationV2ProviderFailureClass,
+  type OrchestrationV2ProviderRef,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2ProviderTurnTokenUsage,
+  type OrchestrationV2TurnItem,
+  type RunId,
+  type ThreadId,
+  type ThreadTokenUsageSnapshot,
+  type TurnItemId,
+  type TurnTokenUsage,
+} from "@t3tools/contracts";
+import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
+
+import type {
+  PikeContextOccupancyWire,
+  PikeConversationRecordWire,
+  PikeReadModelPatchWire,
+  PikeReadModelSnapshotWire,
+  PikeTurnBilledUsageWire,
+  PikeTurnTelemetryWire,
+} from "./hostProtocolSchema.ts";
+
+const decodeJsonUnknown = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
+
+function tryParseJsonRecord(raw: string): Record<string, unknown> | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  try {
+    const parsed = decodeJsonUnknown(trimmed);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function nonNegativeInt(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.trunc(value));
+}
+
+function positiveIntOrUndefined(value: number | undefined): typeof PositiveInt.Type | undefined {
+  if (value === undefined || !Number.isFinite(value)) return undefined;
+  const truncated = Math.trunc(value);
+  return truncated > 0 ? PositiveInt.make(truncated) : undefined;
+}
+
+function classifyPikeErrorCode(
+  errorCode: string | undefined,
+  message: string,
+): OrchestrationV2ProviderFailure {
+  const normalized = (errorCode ?? "").trim().toLowerCase();
+  const safeMessage = (message.trim() || "Pike turn failed.").slice(0, 4000);
+  let failureClass: OrchestrationV2ProviderFailureClass = "provider_error";
+  let retryable: boolean | null = null;
+
+  if (
+    normalized.includes("rate_limit") ||
+    normalized.includes("quota") ||
+    normalized.includes("usage_limit")
+  ) {
+    failureClass = "usage_limit";
+    retryable = true;
+  } else if (
+    normalized.includes("permission") ||
+    normalized.includes("denied") ||
+    normalized.includes("unauthorized") ||
+    normalized.includes("forbidden")
+  ) {
+    failureClass = "permission_error";
+    retryable = false;
+  } else if (
+    normalized.includes("invalid") ||
+    normalized.includes("validation") ||
+    normalized.includes("bad_request")
+  ) {
+    failureClass = "validation_error";
+    retryable = false;
+  } else if (
+    normalized.includes("io_error") ||
+    normalized.includes("timeout") ||
+    normalized.includes("network") ||
+    normalized.includes("transport") ||
+    normalized.includes("protocol")
+  ) {
+    failureClass = "transport_error";
+    retryable = true;
+  }
+
+  return {
+    class: failureClass,
+    message: safeMessage,
+    code: errorCode && errorCode.trim().length > 0 ? errorCode.trim().slice(0, 128) : null,
+    retryable,
+  };
+}
+
+function mapContextOccupancyToTurnTokenUsage(
+  occ: PikeContextOccupancyWire,
+  now: DateTime.Utc,
+): OrchestrationV2ProviderTurnTokenUsage {
+  const inputTokens =
+    nonNegativeInt(occ.input_tokens) +
+    nonNegativeInt(occ.cache_read_tokens) +
+    nonNegativeInt(occ.cache_write_tokens);
+  const maxTokens = occ.max_tokens !== undefined ? nonNegativeInt(occ.max_tokens) : undefined;
+  const autoCompactThreshold = positiveIntOrUndefined(occ.auto_compact_threshold);
+  const promptCacheTtlMs = positiveIntOrUndefined(occ.prompt_cache_ttl_ms);
+  const promptCacheExpiresAt =
+    occ.prompt_cache_expires_at && occ.prompt_cache_expires_at.trim().length > 0
+      ? occ.prompt_cache_expires_at
+      : undefined;
+  const updatedAt =
+    occ.updated_at && occ.updated_at.trim().length > 0 ? occ.updated_at : DateTime.formatIso(now);
+
+  return {
+    usedTokens: nonNegativeInt(occ.used_tokens),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    inputTokens,
+    cachedInputTokens: nonNegativeInt(occ.cache_read_tokens),
+    outputTokens: nonNegativeInt(occ.output_tokens),
+    ...(occ.reasoning_tokens !== undefined
+      ? { reasoningOutputTokens: nonNegativeInt(occ.reasoning_tokens) }
+      : {}),
+    ...(autoCompactThreshold !== undefined ? { autoCompactThreshold } : {}),
+    ...(promptCacheTtlMs !== undefined ? { promptCacheTtlMs } : {}),
+    ...(promptCacheExpiresAt !== undefined ? { promptCacheExpiresAt } : {}),
+    updatedAt,
+  };
+}
+
+function mapContextOccupancyToThreadUsage(
+  occ: PikeContextOccupancyWire,
+  billed: PikeTurnBilledUsageWire | undefined,
+  autoCompactionEnabled: boolean,
+): ThreadTokenUsageSnapshot {
+  const inputTokens =
+    nonNegativeInt(occ.input_tokens) +
+    nonNegativeInt(occ.cache_read_tokens) +
+    nonNegativeInt(occ.cache_write_tokens);
+  const maxTokens = positiveIntOrUndefined(occ.max_tokens);
+  const autoCompactThreshold = positiveIntOrUndefined(occ.auto_compact_threshold);
+  return {
+    usedTokens: nonNegativeInt(occ.used_tokens),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    inputTokens,
+    cachedInputTokens: nonNegativeInt(occ.cache_read_tokens),
+    outputTokens: nonNegativeInt(occ.output_tokens),
+    ...(occ.reasoning_tokens !== undefined
+      ? { reasoningOutputTokens: nonNegativeInt(occ.reasoning_tokens) }
+      : {}),
+    compactsAutomatically: autoCompactionEnabled,
+    ...(autoCompactThreshold !== undefined ? { autoCompactThreshold } : {}),
+    ...(billed !== undefined && billed.has_known_cost && Number.isFinite(billed.total_cost_usd)
+      ? { cost: { amount: billed.total_cost_usd, currency: "USD" } }
+      : {}),
+  };
+}
+
+function mapBilledUsageToTurnTokenUsage(
+  billed: PikeTurnBilledUsageWire,
+  activeModel: string | undefined,
+): TurnTokenUsage {
+  // T3's TurnTokenUsage contract: inputTokens includes cache reads and cache writes
+  // (and Pike's cache_write_tokens already includes cache_write_1h_tokens).
+  const totalInputTokens =
+    nonNegativeInt(billed.input_tokens) +
+    nonNegativeInt(billed.cache_read_tokens) +
+    nonNegativeInt(billed.cache_write_tokens);
+  const outputTokens = nonNegativeInt(billed.output_tokens);
+  const cachedInputTokens = nonNegativeInt(billed.cache_read_tokens);
+  const cacheCreationTokens = nonNegativeInt(billed.cache_write_tokens);
+  const reasoningTokens =
+    billed.reasoning_tokens !== undefined ? nonNegativeInt(billed.reasoning_tokens) : undefined;
+  const trimmedModel = activeModel?.trim();
+
+  return {
+    usageScope: "main_agent",
+    usageStatus: "complete",
+    inputTokens: totalInputTokens,
+    outputTokens,
+    ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+    ...(cacheCreationTokens > 0 ? { cacheCreationTokens } : {}),
+    ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
+    hasSubagents: false,
+    ...(trimmedModel && trimmedModel.length > 0 ? { models: [trimmedModel] } : {}),
+  };
+}
+
+interface StreamingToolState {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  argumentsJson: string;
+  output: string;
+  readonly itemId: TurnItemId;
+  readonly nodeId: NodeId;
+  readonly ordinal: number;
+  readonly startedAt: DateTime.Utc;
+  settled: boolean;
+}
+
+interface PendingSteerEntry {
+  readonly messageId: MessageId;
+  readonly text: string;
+  readonly runId: RunId;
+}
+
+export interface ActivePikeTurnContext {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly runOrdinal: number;
+  readonly providerTurnOrdinal: number;
+  readonly attemptId: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"];
+  readonly rootNodeId: NodeId;
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly startedAt: DateTime.Utc;
+  providerTurn: OrchestrationV2ProviderTurn;
+  nativeTurnId: string | null;
+  stepIndex: number;
+  nextOrdinal: number;
+  activeReasoning: {
+    readonly nativeItemId: string;
+    readonly itemId: TurnItemId;
+    readonly nodeId: NodeId;
+    readonly ordinal: number;
+    readonly startedAt: DateTime.Utc;
+    text: string;
+  } | null;
+  activeAssistant: {
+    readonly nativeItemId: string;
+    readonly messageId: MessageId;
+    readonly itemId: TurnItemId;
+    readonly nodeId: NodeId;
+    readonly ordinal: number;
+    readonly startedAt: DateTime.Utc;
+    text: string;
+  } | null;
+  readonly tools: Map<string, StreamingToolState>;
+  readonly pendingSteers: Array<PendingSteerEntry>;
+  latestContextOccupancy: PikeContextOccupancyWire | undefined;
+  latestBilledUsage: PikeTurnBilledUsageWire | undefined;
+}
+
+export interface PikeProjectionState {
+  hasCommittedGenesis: boolean;
+  activeModel: string;
+  autoCompactionEnabled: boolean;
+  sessionLocator: string;
+  sessionId: string;
+  cwd: string;
+  retainedTurnIds: Set<string>;
+  contextWindowByModel: Map<string, number>;
+  providerThread: OrchestrationV2ProviderThread | null;
+  activeTurn: ActivePikeTurnContext | null;
+}
+
+export interface PikeProjectorHooks {
+  readonly onGenesisCommitted?: () => void;
+  readonly onTurnSettled?: () => void;
+}
+
+export class PikeTurnProjector {
+  readonly state: PikeProjectionState;
+  private readonly driver: ProviderAdapter.ProviderAdapterV2["Service"]["driver"];
+  private readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  private readonly hooks: PikeProjectorHooks;
+
+  constructor(input: {
+    readonly driver: ProviderAdapter.ProviderAdapterV2["Service"]["driver"];
+    readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+    readonly initialSnapshot: PikeReadModelSnapshotWire;
+    readonly hooks?: PikeProjectorHooks;
+  }) {
+    this.driver = input.driver;
+    this.idAllocator = input.idAllocator;
+    this.hooks = input.hooks ?? {};
+    const retained = new Set<string>(input.initialSnapshot.retained_turn_ids ?? []);
+    const contextWindows = new Map<string, number>();
+    if (
+      input.initialSnapshot.model.trim().length > 0 &&
+      input.initialSnapshot.context_occupancy?.max_tokens !== undefined &&
+      input.initialSnapshot.context_occupancy.max_tokens > 0
+    ) {
+      contextWindows.set(
+        input.initialSnapshot.model.trim(),
+        Math.trunc(input.initialSnapshot.context_occupancy.max_tokens),
+      );
+    }
+    this.state = {
+      hasCommittedGenesis: input.initialSnapshot.has_committed_genesis,
+      activeModel: input.initialSnapshot.model,
+      autoCompactionEnabled: input.initialSnapshot.auto_compaction_enabled,
+      sessionLocator: input.initialSnapshot.session_locator,
+      sessionId: input.initialSnapshot.session_id,
+      cwd: input.initialSnapshot.cwd,
+      retainedTurnIds: retained,
+      contextWindowByModel: contextWindows,
+      providerThread: null,
+      activeTurn: null,
+    };
+  }
+
+  private strongRef(nativeId: string): OrchestrationV2ProviderRef {
+    return { driver: this.driver, nativeId, strength: "strong" };
+  }
+
+  setProviderThread(providerThread: OrchestrationV2ProviderThread): void {
+    this.state.providerThread = providerThread;
+  }
+
+  beginTurn(input: {
+    readonly turnInput: Pick<
+      ProviderAdapter.ProviderAdapterV2TurnInput,
+      | "threadId"
+      | "runId"
+      | "runOrdinal"
+      | "providerTurnOrdinal"
+      | "attemptId"
+      | "rootNodeId"
+      | "providerThread"
+    >;
+    readonly nativeTurnId: string | undefined;
+    readonly now: DateTime.Utc;
+  }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const resolvedNativeId =
+      input.nativeTurnId && input.nativeTurnId.trim().length > 0 ? input.nativeTurnId.trim() : null;
+    const providerTurnId = this.idAllocator.derive.providerTurn({
+      driver: this.driver,
+      nativeTurnId:
+        resolvedNativeId ??
+        `${input.turnInput.providerThread.id}:turn:${input.turnInput.runOrdinal}`,
+    });
+    const providerTurn: OrchestrationV2ProviderTurn = {
+      id: providerTurnId,
+      providerThreadId: input.turnInput.providerThread.id,
+      nodeId: input.turnInput.rootNodeId,
+      runAttemptId: input.turnInput.attemptId,
+      nativeTurnRef: resolvedNativeId !== null ? this.strongRef(resolvedNativeId) : null,
+      ordinal: PositiveInt.make(Math.max(1, input.turnInput.providerTurnOrdinal)),
+      status: "running",
+      startedAt: input.now,
+      completedAt: null,
+      ...(this.state.activeModel.trim().length > 0 ? { model: this.state.activeModel.trim() } : {}),
+    };
+
+    this.state.providerThread = input.turnInput.providerThread;
+    this.state.activeTurn = {
+      threadId: input.turnInput.threadId,
+      runId: input.turnInput.runId,
+      runOrdinal: input.turnInput.runOrdinal,
+      providerTurnOrdinal: input.turnInput.providerTurnOrdinal,
+      attemptId: input.turnInput.attemptId,
+      rootNodeId: input.turnInput.rootNodeId,
+      providerThread: input.turnInput.providerThread,
+      startedAt: input.now,
+      providerTurn,
+      nativeTurnId: resolvedNativeId,
+      stepIndex: 0,
+      nextOrdinal: 1,
+      activeReasoning: null,
+      activeAssistant: null,
+      tools: new Map(),
+      pendingSteers: [],
+      latestContextOccupancy: undefined,
+      latestBilledUsage: undefined,
+    };
+
+    if (resolvedNativeId === null) {
+      return [];
+    }
+
+    return [
+      {
+        type: "provider_turn.updated",
+        driver: this.driver,
+        threadId: input.turnInput.threadId,
+        providerTurn,
+      },
+    ];
+  }
+
+  registerPendingSteer(input: {
+    readonly messageId: MessageId;
+    readonly text: string;
+    readonly runId: RunId;
+  }): ProviderAdapter.ProviderAdapterV2Event | undefined {
+    const turn = this.state.activeTurn;
+    if (turn === null) return undefined;
+    turn.pendingSteers.push({
+      messageId: input.messageId,
+      text: input.text,
+      runId: input.runId,
+    });
+    return {
+      type: "steer.updated",
+      driver: this.driver,
+      threadId: turn.threadId,
+      runId: input.runId,
+      messageId: input.messageId,
+      status: "pending",
+    };
+  }
+
+  applySnapshot(
+    snapshot: PikeReadModelSnapshotWire,
+    now: DateTime.Utc,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    if (snapshot.has_committed_genesis && !this.state.hasCommittedGenesis) {
+      this.state.hasCommittedGenesis = true;
+      this.hooks.onGenesisCommitted?.();
+    }
+    if (snapshot.model.trim().length > 0) {
+      this.state.activeModel = snapshot.model.trim();
+    }
+    if (snapshot.session_locator.trim().length > 0) {
+      this.state.sessionLocator = snapshot.session_locator.trim();
+    }
+    this.state.autoCompactionEnabled = snapshot.auto_compaction_enabled;
+    for (const tid of snapshot.retained_turn_ids ?? []) {
+      if (tid.trim().length > 0) this.state.retainedTurnIds.add(tid.trim());
+    }
+    if (snapshot.context_occupancy !== undefined) {
+      return this.applyTelemetry(snapshot.context_occupancy, snapshot.turn_telemetry, now);
+    }
+    return [];
+  }
+
+  applyPatch(
+    patch: PikeReadModelPatchWire,
+    now: DateTime.Utc,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    switch (patch.kind) {
+      case "session_settings_changed": {
+        if (patch.model !== undefined && patch.model.trim().length > 0) {
+          this.state.activeModel = patch.model.trim();
+        }
+        if (patch.auto_compaction_enabled !== undefined) {
+          this.state.autoCompactionEnabled = patch.auto_compaction_enabled;
+        }
+        if (patch.session_locator !== undefined && patch.session_locator.trim().length > 0) {
+          this.state.sessionLocator = patch.session_locator.trim();
+        }
+        return [];
+      }
+
+      case "prompt_admitted": {
+        const turn = this.state.activeTurn;
+        if (turn === null) return [];
+        const trimmedTurnId = patch.turn_id.trim();
+        if (trimmedTurnId.length > 0 && turn.nativeTurnId !== trimmedTurnId) {
+          turn.nativeTurnId = trimmedTurnId;
+          turn.providerTurn = {
+            ...turn.providerTurn,
+            nativeTurnRef: this.strongRef(trimmedTurnId),
+          };
+          return [
+            {
+              type: "provider_turn.updated",
+              driver: this.driver,
+              threadId: turn.threadId,
+              providerTurn: turn.providerTurn,
+            },
+          ];
+        }
+        return [];
+      }
+
+      case "assistant_reasoning_delta": {
+        const turn = this.state.activeTurn;
+        if (turn === null || patch.text.length === 0) return [];
+        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        if (turn.activeReasoning === null) {
+          const nativeItemId = `${turn.nativeTurnId ?? turn.providerTurn.id}:reasoning:${turn.stepIndex}`;
+          const itemId = this.idAllocator.derive.turnItemFromProviderItem({
+            driver: this.driver,
+            nativeItemId,
+          });
+          const nodeId = this.idAllocator.derive.nodeFromProviderItem({
+            driver: this.driver,
+            nativeItemId,
+          });
+          const ordinal = turn.nextOrdinal;
+          turn.nextOrdinal += 1;
+          turn.activeReasoning = {
+            nativeItemId,
+            itemId,
+            nodeId,
+            ordinal,
+            startedAt: now,
+            text: patch.text,
+          };
+          events.push(
+            this.makeNodeEvent(turn, nodeId, "reasoning", "running", nativeItemId, now, null),
+          );
+        } else {
+          turn.activeReasoning.text += patch.text;
+        }
+        events.push(
+          this.makeReasoningItemEvent(turn, turn.activeReasoning, "running", true, now, null),
+        );
+        return events;
+      }
+
+      case "assistant_text_delta": {
+        const turn = this.state.activeTurn;
+        if (turn === null || patch.text.length === 0) return [];
+        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        if (turn.activeReasoning !== null) {
+          events.push(
+            this.makeNodeEvent(
+              turn,
+              turn.activeReasoning.nodeId,
+              "reasoning",
+              "completed",
+              turn.activeReasoning.nativeItemId,
+              turn.activeReasoning.startedAt,
+              now,
+            ),
+            this.makeReasoningItemEvent(turn, turn.activeReasoning, "completed", false, now, now),
+          );
+          turn.activeReasoning = null;
+        }
+        if (turn.activeAssistant === null) {
+          const nativeItemId = `${turn.nativeTurnId ?? turn.providerTurn.id}:assistant:${turn.stepIndex}`;
+          const itemId = this.idAllocator.derive.turnItemFromProviderItem({
+            driver: this.driver,
+            nativeItemId,
+          });
+          const nodeId = this.idAllocator.derive.nodeFromProviderItem({
+            driver: this.driver,
+            nativeItemId,
+          });
+          const messageId = this.idAllocator.derive.messageFromProviderItem({
+            driver: this.driver,
+            nativeItemId,
+          });
+          const ordinal = turn.nextOrdinal;
+          turn.nextOrdinal += 1;
+          turn.activeAssistant = {
+            nativeItemId,
+            messageId,
+            itemId,
+            nodeId,
+            ordinal,
+            startedAt: now,
+            text: patch.text,
+          };
+          events.push(
+            this.makeNodeEvent(
+              turn,
+              nodeId,
+              "assistant_message",
+              "running",
+              nativeItemId,
+              now,
+              null,
+            ),
+          );
+        } else {
+          turn.activeAssistant.text += patch.text;
+        }
+        events.push(
+          this.makeAssistantMessageEvent(turn, turn.activeAssistant, true, now),
+          this.makeAssistantItemEvent(turn, turn.activeAssistant, "running", true, now, null),
+        );
+        return events;
+      }
+
+      case "assistant_tool_call_delta": {
+        const turn = this.state.activeTurn;
+        if (turn === null || patch.id.trim().length === 0) return [];
+        const toolCallId = patch.id.trim();
+        let state = turn.tools.get(toolCallId);
+        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        if (state === undefined) {
+          const itemId = this.idAllocator.derive.turnItemFromProviderItem({
+            driver: this.driver,
+            nativeItemId: toolCallId,
+          });
+          const nodeId = this.idAllocator.derive.nodeFromProviderItem({
+            driver: this.driver,
+            nativeItemId: toolCallId,
+          });
+          const ordinal = turn.nextOrdinal;
+          turn.nextOrdinal += 1;
+          state = {
+            toolCallId,
+            toolName: patch.name.trim() || "tool",
+            argumentsJson: patch.arguments_delta,
+            output: "",
+            itemId,
+            nodeId,
+            ordinal,
+            startedAt: now,
+            settled: false,
+          };
+          turn.tools.set(toolCallId, state);
+          events.push(
+            this.makeNodeEvent(turn, nodeId, "tool_call", "running", toolCallId, now, null),
+          );
+        } else {
+          state.argumentsJson += patch.arguments_delta;
+        }
+        events.push(this.makeToolItemEvent(turn, state, "running", now, null));
+        return events;
+      }
+
+      case "tool_started": {
+        const turn = this.state.activeTurn;
+        if (turn === null) return [];
+        const toolCallId = patch.tool.tool_call_id.trim();
+        let state = turn.tools.get(toolCallId);
+        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        if (state === undefined) {
+          const itemId = this.idAllocator.derive.turnItemFromProviderItem({
+            driver: this.driver,
+            nativeItemId: toolCallId,
+          });
+          const nodeId = this.idAllocator.derive.nodeFromProviderItem({
+            driver: this.driver,
+            nativeItemId: toolCallId,
+          });
+          const ordinal = turn.nextOrdinal;
+          turn.nextOrdinal += 1;
+          state = {
+            toolCallId,
+            toolName: patch.tool.tool_name.trim() || "tool",
+            argumentsJson: patch.tool.arguments_json,
+            output: patch.tool.stdout_tail ?? "",
+            itemId,
+            nodeId,
+            ordinal,
+            startedAt: now,
+            settled: false,
+          };
+          turn.tools.set(toolCallId, state);
+          events.push(
+            this.makeNodeEvent(turn, nodeId, "tool_call", "running", toolCallId, now, null),
+          );
+        } else if (patch.tool.arguments_json.length > 0) {
+          state.argumentsJson = patch.tool.arguments_json;
+        }
+        events.push(this.makeToolItemEvent(turn, state, "running", now, null));
+        return events;
+      }
+
+      case "tool_output_delta": {
+        const turn = this.state.activeTurn;
+        if (turn === null || patch.text.length === 0) return [];
+        const state = turn.tools.get(patch.tool_call_id.trim());
+        if (state === undefined) return [];
+        state.output += patch.text;
+        if (state.toolName === "bash") {
+          return [
+            {
+              type: "command_output.delta",
+              driver: this.driver,
+              threadId: turn.threadId,
+              itemId: state.itemId,
+              chunk: patch.text,
+            },
+          ];
+        }
+        return [];
+      }
+
+      case "tool_completed": {
+        const turn = this.state.activeTurn;
+        if (turn === null) return [];
+        const toolCallId = patch.tool_call_id.trim();
+        let state = turn.tools.get(toolCallId);
+        if (state === undefined) {
+          const itemId = this.idAllocator.derive.turnItemFromProviderItem({
+            driver: this.driver,
+            nativeItemId: toolCallId,
+          });
+          const nodeId = this.idAllocator.derive.nodeFromProviderItem({
+            driver: this.driver,
+            nativeItemId: toolCallId,
+          });
+          const ordinal = turn.nextOrdinal;
+          turn.nextOrdinal += 1;
+          state = {
+            toolCallId,
+            toolName: patch.record.tool_name?.trim() || "tool",
+            argumentsJson: patch.record.arguments_json ?? "",
+            output: "",
+            itemId,
+            nodeId,
+            ordinal,
+            startedAt: now,
+            settled: false,
+          };
+          turn.tools.set(toolCallId, state);
+        }
+        state.settled = true;
+        if (patch.record.content !== undefined) {
+          state.output = patch.record.content;
+        }
+        const status = patch.record.success === false ? "failed" : "completed";
+        return [
+          this.makeNodeEvent(
+            turn,
+            state.nodeId,
+            "tool_call",
+            status,
+            toolCallId,
+            state.startedAt,
+            now,
+          ),
+          this.makeToolItemEvent(turn, state, status, now, now, patch.record),
+        ];
+      }
+
+      case "record_appended": {
+        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const record = patch.record;
+        if (record.type === "session_genesis") {
+          if (!this.state.hasCommittedGenesis) {
+            this.state.hasCommittedGenesis = true;
+            this.hooks.onGenesisCommitted?.();
+          }
+          return events;
+        }
+
+        const turn = this.state.activeTurn;
+        if (turn === null) return events;
+
+        if (record.type === "user") {
+          if (turn.pendingSteers.length > 0) {
+            const text = record.text ?? "";
+            const matchIndex = turn.pendingSteers.findIndex((steer) => steer.text === text);
+            const resolved =
+              matchIndex >= 0 ? turn.pendingSteers.splice(matchIndex, 1)[0] : undefined;
+            if (resolved !== undefined) {
+              events.push({
+                type: "steer.updated",
+                driver: this.driver,
+                threadId: turn.threadId,
+                runId: resolved.runId,
+                messageId: resolved.messageId,
+                status: "completed",
+                atPromptStart: true,
+              });
+            }
+          }
+          return events;
+        }
+
+        if (record.type === "assistant") {
+          if (record.model && record.model.trim().length > 0) {
+            this.state.activeModel = record.model.trim();
+            turn.providerTurn = { ...turn.providerTurn, model: this.state.activeModel };
+          }
+          if (turn.activeReasoning !== null) {
+            if (record.reasoning && record.reasoning.length > turn.activeReasoning.text.length) {
+              turn.activeReasoning.text = record.reasoning;
+            }
+            events.push(
+              this.makeNodeEvent(
+                turn,
+                turn.activeReasoning.nodeId,
+                "reasoning",
+                "completed",
+                turn.activeReasoning.nativeItemId,
+                turn.activeReasoning.startedAt,
+                now,
+              ),
+              this.makeReasoningItemEvent(turn, turn.activeReasoning, "completed", false, now, now),
+            );
+            turn.activeReasoning = null;
+          }
+          const finalText = record.text ?? "";
+          if (turn.activeAssistant !== null) {
+            if (finalText.length > turn.activeAssistant.text.length) {
+              turn.activeAssistant.text = finalText;
+            }
+            events.push(
+              this.makeNodeEvent(
+                turn,
+                turn.activeAssistant.nodeId,
+                "assistant_message",
+                "completed",
+                turn.activeAssistant.nativeItemId,
+                turn.activeAssistant.startedAt,
+                now,
+              ),
+              this.makeAssistantMessageEvent(turn, turn.activeAssistant, false, now),
+              this.makeAssistantItemEvent(turn, turn.activeAssistant, "completed", false, now, now),
+            );
+            turn.activeAssistant = null;
+          } else if (finalText.length > 0) {
+            const nativeItemId = `${turn.nativeTurnId ?? turn.providerTurn.id}:assistant:${turn.stepIndex}`;
+            const itemId = this.idAllocator.derive.turnItemFromProviderItem({
+              driver: this.driver,
+              nativeItemId,
+            });
+            const nodeId = this.idAllocator.derive.nodeFromProviderItem({
+              driver: this.driver,
+              nativeItemId,
+            });
+            const messageId = this.idAllocator.derive.messageFromProviderItem({
+              driver: this.driver,
+              nativeItemId,
+            });
+            const ordinal = turn.nextOrdinal;
+            turn.nextOrdinal += 1;
+            const snapshotAssistant = {
+              nativeItemId,
+              messageId,
+              itemId,
+              nodeId,
+              ordinal,
+              startedAt: now,
+              text: finalText,
+            };
+            events.push(
+              this.makeNodeEvent(
+                turn,
+                nodeId,
+                "assistant_message",
+                "completed",
+                nativeItemId,
+                now,
+                now,
+              ),
+              this.makeAssistantMessageEvent(turn, snapshotAssistant, false, now),
+              this.makeAssistantItemEvent(turn, snapshotAssistant, "completed", false, now, now),
+            );
+          }
+          turn.stepIndex += 1;
+        }
+        return events;
+      }
+
+      case "turn_telemetry_updated": {
+        return this.applyTelemetry(patch.context_occupancy, patch.turn_telemetry, now);
+      }
+
+      case "run_finished": {
+        return this.finishTurn(patch, now);
+      }
+
+      case "session_replaced": {
+        this.state.hasCommittedGenesis = false;
+        this.state.sessionId = patch.session_id;
+        this.state.sessionLocator = patch.session_locator;
+        this.state.cwd = patch.cwd;
+        this.state.activeModel = patch.model;
+        this.state.retainedTurnIds.clear();
+        return [];
+      }
+
+      default:
+        return [];
+    }
+  }
+
+  private applyTelemetry(
+    occInput: PikeContextOccupancyWire | undefined,
+    turnTelemetry: PikeTurnTelemetryWire | undefined,
+    now: DateTime.Utc,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const occ = occInput ?? turnTelemetry?.context_occupancy;
+    const billed = turnTelemetry?.billed_usage;
+    if (occ === undefined && billed === undefined) return [];
+
+    if (
+      occ?.max_tokens !== undefined &&
+      occ.max_tokens > 0 &&
+      this.state.activeModel.trim().length > 0
+    ) {
+      this.state.contextWindowByModel.set(
+        this.state.activeModel.trim(),
+        Math.trunc(occ.max_tokens),
+      );
+    }
+
+    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    const turn = this.state.activeTurn;
+    if (turn !== null) {
+      if (occ !== undefined) {
+        turn.latestContextOccupancy = occ;
+      }
+      if (billed !== undefined) {
+        turn.latestBilledUsage = billed;
+      }
+      const tokenUsage =
+        occ !== undefined
+          ? mapContextOccupancyToTurnTokenUsage(occ, now)
+          : turn.providerTurn.tokenUsage;
+      const turnTokenUsage =
+        billed !== undefined
+          ? mapBilledUsageToTurnTokenUsage(billed, this.state.activeModel)
+          : turn.providerTurn.turnTokenUsage;
+      turn.providerTurn = {
+        ...turn.providerTurn,
+        ...(tokenUsage !== undefined ? { tokenUsage } : {}),
+        ...(turnTokenUsage !== undefined ? { turnTokenUsage } : {}),
+      };
+      events.push({
+        type: "provider_turn.updated",
+        driver: this.driver,
+        threadId: turn.threadId,
+        providerTurn: turn.providerTurn,
+      });
+    }
+
+    if (occ !== undefined && this.state.providerThread !== null) {
+      const updatedThread: OrchestrationV2ProviderThread = {
+        ...this.state.providerThread,
+        contextUsage: mapContextOccupancyToThreadUsage(
+          occ,
+          billed,
+          this.state.autoCompactionEnabled,
+        ),
+        updatedAt: now,
+      };
+      this.state.providerThread = updatedThread;
+      events.push({
+        type: "provider_thread.updated",
+        driver: this.driver,
+        providerThread: updatedThread,
+      });
+    }
+
+    return events;
+  }
+
+  private settleOpenItems(
+    turn: ActivePikeTurnContext,
+    itemStatus: "completed" | "interrupted" | "failed" | "cancelled",
+    now: DateTime.Utc,
+  ): Array<ProviderAdapter.ProviderAdapterV2Event> {
+    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    if (turn.activeReasoning !== null) {
+      events.push(
+        this.makeNodeEvent(
+          turn,
+          turn.activeReasoning.nodeId,
+          "reasoning",
+          itemStatus,
+          turn.activeReasoning.nativeItemId,
+          turn.activeReasoning.startedAt,
+          now,
+        ),
+        this.makeReasoningItemEvent(turn, turn.activeReasoning, itemStatus, false, now, now),
+      );
+      turn.activeReasoning = null;
+    }
+    if (turn.activeAssistant !== null) {
+      events.push(
+        this.makeNodeEvent(
+          turn,
+          turn.activeAssistant.nodeId,
+          "assistant_message",
+          itemStatus,
+          turn.activeAssistant.nativeItemId,
+          turn.activeAssistant.startedAt,
+          now,
+        ),
+        this.makeAssistantMessageEvent(turn, turn.activeAssistant, false, now),
+        this.makeAssistantItemEvent(turn, turn.activeAssistant, itemStatus, false, now, now),
+      );
+      turn.activeAssistant = null;
+    }
+    for (const tool of turn.tools.values()) {
+      if (tool.settled) continue;
+      tool.settled = true;
+      events.push(
+        this.makeNodeEvent(
+          turn,
+          tool.nodeId,
+          "tool_call",
+          itemStatus,
+          tool.toolCallId,
+          tool.startedAt,
+          now,
+        ),
+        this.makeToolItemEvent(turn, tool, itemStatus, now, now),
+      );
+    }
+    while (turn.pendingSteers.length > 0) {
+      const steer = turn.pendingSteers.shift()!;
+      events.push({
+        type: "steer.updated",
+        driver: this.driver,
+        threadId: turn.threadId,
+        runId: steer.runId,
+        messageId: steer.messageId,
+        status: "cancelled",
+      });
+    }
+    return events;
+  }
+
+  private finishTurn(
+    patch: Extract<PikeReadModelPatchWire, { kind: "run_finished" }>,
+    now: DateTime.Utc,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const turn = this.state.activeTurn;
+    if (turn === null) return [];
+    this.state.activeTurn = null;
+
+    const trimmedTurnId = patch.turn_id.trim();
+    if (trimmedTurnId.length > 0) {
+      turn.nativeTurnId = trimmedTurnId;
+      turn.providerTurn = {
+        ...turn.providerTurn,
+        nativeTurnRef: this.strongRef(trimmedTurnId),
+      };
+      if (!patch.prompt_dropped) {
+        this.state.retainedTurnIds.add(trimmedTurnId);
+      }
+    }
+
+    const terminalStatus =
+      patch.outcome === "completed"
+        ? ("completed" as const)
+        : patch.outcome === "aborted"
+          ? ("interrupted" as const)
+          : ("failed" as const);
+
+    const events = this.settleOpenItems(turn, terminalStatus, now);
+
+    const finalTurn: OrchestrationV2ProviderTurn = {
+      ...turn.providerTurn,
+      status: terminalStatus,
+      completedAt: now,
+      ...(patch.prompt_dropped ? { promptDropped: true as const } : {}),
+    };
+    events.push({
+      type: "provider_turn.updated",
+      driver: this.driver,
+      threadId: turn.threadId,
+      providerTurn: finalTurn,
+    });
+
+    if (this.state.providerThread !== null) {
+      const updatedThread: OrchestrationV2ProviderThread = {
+        ...this.state.providerThread,
+        status: "idle",
+        updatedAt: now,
+      };
+      this.state.providerThread = updatedThread;
+      events.push({
+        type: "provider_thread.updated",
+        driver: this.driver,
+        providerThread: updatedThread,
+        retainedNativeTurnIds: [...this.state.retainedTurnIds],
+      });
+    }
+
+    const runOrdinal = PositiveInt.make(Math.max(1, turn.runOrdinal));
+    if (terminalStatus === "failed") {
+      const failure = classifyPikeErrorCode(
+        patch.error_code,
+        patch.error_message ?? "Pike turn failed.",
+      );
+      events.push({
+        type: "turn.terminal",
+        driver: this.driver,
+        providerThreadId: turn.providerThread.id,
+        providerTurnId: finalTurn.id,
+        runOrdinal,
+        failureItemOrdinal: PositiveInt.make(turn.nextOrdinal),
+        status: "failed",
+        failure,
+        threadDisposition: "reusable",
+        ...(patch.prompt_dropped ? { promptDropped: true as const } : {}),
+      });
+    } else {
+      const reason = patch.error_message?.trim();
+      events.push({
+        type: "turn.terminal",
+        driver: this.driver,
+        providerThreadId: turn.providerThread.id,
+        providerTurnId: finalTurn.id,
+        runOrdinal,
+        status: terminalStatus,
+        failure: null,
+        ...(reason && reason.length > 0 ? { reason } : {}),
+        threadDisposition: "reusable",
+        ...(patch.prompt_dropped ? { promptDropped: true as const } : {}),
+      });
+    }
+
+    this.hooks.onTurnSettled?.();
+    return events;
+  }
+
+  settleOnTransportFailure(
+    detail: string,
+    now: DateTime.Utc,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const turn = this.state.activeTurn;
+    if (turn === null) return [];
+    this.state.activeTurn = null;
+
+    const events = this.settleOpenItems(turn, "failed", now);
+    const finalTurn: OrchestrationV2ProviderTurn = {
+      ...turn.providerTurn,
+      status: "failed",
+      completedAt: now,
+    };
+    events.push({
+      type: "provider_turn.updated",
+      driver: this.driver,
+      threadId: turn.threadId,
+      providerTurn: finalTurn,
+    });
+    events.push({
+      type: "turn.terminal",
+      driver: this.driver,
+      providerThreadId: turn.providerThread.id,
+      providerTurnId: finalTurn.id,
+      runOrdinal: PositiveInt.make(Math.max(1, turn.runOrdinal)),
+      failureItemOrdinal: PositiveInt.make(turn.nextOrdinal),
+      status: "failed",
+      failure: {
+        class: "transport_error",
+        message: detail.trim() || "Pike daemon connection closed unexpectedly.",
+        code: "transport_error",
+        retryable: true,
+      },
+      threadDisposition: "broken",
+    });
+    return events;
+  }
+
+  private makeNodeEvent(
+    turn: ActivePikeTurnContext,
+    nodeId: NodeId,
+    kind: OrchestrationV2ExecutionNode["kind"],
+    status: OrchestrationV2ExecutionNode["status"],
+    nativeItemId: string,
+    startedAt: DateTime.Utc,
+    completedAt: DateTime.Utc | null,
+  ): ProviderAdapter.ProviderAdapterV2Event {
+    return {
+      type: "node.updated",
+      driver: this.driver,
+      node: {
+        id: nodeId,
+        threadId: turn.threadId,
+        runId: turn.runId,
+        parentNodeId: turn.rootNodeId,
+        rootNodeId: turn.rootNodeId,
+        kind,
+        status,
+        countsForRun: true,
+        providerThreadId: turn.providerThread.id,
+        providerTurnId: turn.providerTurn.id,
+        nativeItemRef: this.strongRef(nativeItemId),
+        runtimeRequestId: null,
+        checkpointScopeId: null,
+        startedAt,
+        completedAt,
+      },
+    };
+  }
+
+  private makeReasoningItemEvent(
+    turn: ActivePikeTurnContext,
+    reasoning: NonNullable<ActivePikeTurnContext["activeReasoning"]>,
+    status: OrchestrationV2TurnItem["status"],
+    streaming: boolean,
+    updatedAt: DateTime.Utc,
+    completedAt: DateTime.Utc | null,
+  ): ProviderAdapter.ProviderAdapterV2Event {
+    return {
+      type: "turn_item.updated",
+      driver: this.driver,
+      turnItem: {
+        id: reasoning.itemId,
+        threadId: turn.threadId,
+        runId: turn.runId,
+        nodeId: reasoning.nodeId,
+        providerThreadId: turn.providerThread.id,
+        providerTurnId: turn.providerTurn.id,
+        nativeItemRef: this.strongRef(reasoning.nativeItemId),
+        parentItemId: null,
+        ordinal: reasoning.ordinal,
+        status,
+        title: "Thinking",
+        startedAt: reasoning.startedAt,
+        completedAt,
+        updatedAt,
+        type: "reasoning",
+        text: reasoning.text,
+        streaming,
+      },
+    };
+  }
+
+  private makeAssistantMessageEvent(
+    turn: ActivePikeTurnContext,
+    assistant: NonNullable<ActivePikeTurnContext["activeAssistant"]>,
+    streaming: boolean,
+    updatedAt: DateTime.Utc,
+  ): ProviderAdapter.ProviderAdapterV2Event {
+    const message: OrchestrationV2ConversationMessage = {
+      id: assistant.messageId,
+      threadId: turn.threadId,
+      runId: turn.runId,
+      nodeId: assistant.nodeId,
+      role: "assistant",
+      text: assistant.text,
+      attachments: [],
+      streaming,
+      createdBy: "agent",
+      creationSource: "provider",
+      createdAt: assistant.startedAt,
+      updatedAt,
+    };
+    return {
+      type: "message.updated",
+      driver: this.driver,
+      message,
+    };
+  }
+
+  private makeAssistantItemEvent(
+    turn: ActivePikeTurnContext,
+    assistant: NonNullable<ActivePikeTurnContext["activeAssistant"]>,
+    status: OrchestrationV2TurnItem["status"],
+    streaming: boolean,
+    updatedAt: DateTime.Utc,
+    completedAt: DateTime.Utc | null,
+  ): ProviderAdapter.ProviderAdapterV2Event {
+    return {
+      type: "turn_item.updated",
+      driver: this.driver,
+      turnItem: {
+        id: assistant.itemId,
+        threadId: turn.threadId,
+        runId: turn.runId,
+        nodeId: assistant.nodeId,
+        providerThreadId: turn.providerThread.id,
+        providerTurnId: turn.providerTurn.id,
+        nativeItemRef: this.strongRef(assistant.nativeItemId),
+        parentItemId: null,
+        ordinal: assistant.ordinal,
+        status,
+        title: null,
+        startedAt: assistant.startedAt,
+        completedAt,
+        updatedAt,
+        type: "assistant_message",
+        messageId: assistant.messageId,
+        text: assistant.text,
+        streaming,
+      },
+    };
+  }
+
+  private makeToolItemEvent(
+    turn: ActivePikeTurnContext,
+    tool: StreamingToolState,
+    status: OrchestrationV2TurnItem["status"],
+    updatedAt: DateTime.Utc,
+    completedAt: DateTime.Utc | null,
+    record?: PikeConversationRecordWire,
+  ): ProviderAdapter.ProviderAdapterV2Event {
+    const base = {
+      id: tool.itemId,
+      threadId: turn.threadId,
+      runId: turn.runId,
+      nodeId: tool.nodeId,
+      providerThreadId: turn.providerThread.id,
+      providerTurnId: turn.providerTurn.id,
+      nativeItemRef: this.strongRef(tool.toolCallId),
+      parentItemId: null,
+      ordinal: tool.ordinal,
+      status,
+      title: tool.toolName,
+      startedAt: tool.startedAt,
+      completedAt,
+      updatedAt,
+    } as const;
+
+    const parsedArgs = tryParseJsonRecord(tool.argumentsJson);
+    const parsedDetails = record?.details_json
+      ? tryParseJsonRecord(record.details_json)
+      : undefined;
+
+    if (tool.toolName === "bash") {
+      const command =
+        typeof parsedArgs?.["command"] === "string" ? parsedArgs["command"] : tool.argumentsJson;
+      const rawExitCode = parsedDetails?.["exit_code"];
+      const exitCode =
+        typeof rawExitCode === "number" && Number.isInteger(rawExitCode) ? rawExitCode : undefined;
+      return {
+        type: "turn_item.updated",
+        driver: this.driver,
+        turnItem: {
+          ...base,
+          type: "command_execution",
+          input: command,
+          ...(tool.output.length > 0 ? { output: tool.output } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+        },
+      };
+    }
+
+    if (tool.toolName === "edit" || tool.toolName === "write") {
+      const filePath =
+        typeof parsedArgs?.["path"] === "string" && parsedArgs["path"].trim().length > 0
+          ? parsedArgs["path"].trim()
+          : tool.toolName;
+      return {
+        type: "turn_item.updated",
+        driver: this.driver,
+        turnItem: {
+          ...base,
+          type: "file_change",
+          fileName: filePath,
+          ...(typeof parsedArgs?.["old_text"] === "string"
+            ? { oldStr: parsedArgs["old_text"] }
+            : {}),
+          ...(typeof parsedArgs?.["new_text"] === "string"
+            ? { newStr: parsedArgs["new_text"] }
+            : {}),
+        },
+      };
+    }
+
+    if (tool.toolName === "find" || tool.toolName === "grep") {
+      const pattern =
+        typeof parsedArgs?.["pattern"] === "string" ? parsedArgs["pattern"] : undefined;
+      return {
+        type: "turn_item.updated",
+        driver: this.driver,
+        turnItem: {
+          ...base,
+          type: "file_search",
+          ...(pattern !== undefined ? { pattern } : {}),
+        },
+      };
+    }
+
+    return {
+      type: "turn_item.updated",
+      driver: this.driver,
+      turnItem: {
+        ...base,
+        type: "dynamic_tool",
+        toolName: tool.toolName,
+        input: parsedArgs ?? tool.argumentsJson,
+        ...(tool.output.length > 0 ? { output: tool.output } : {}),
+      },
+    };
+  }
+}
