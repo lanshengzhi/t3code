@@ -16,6 +16,7 @@ import {
 import { brokenVersionDetail } from "@t3tools/provider-core/server/compatibility";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -27,6 +28,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
@@ -42,15 +44,37 @@ import {
   type PikeHostProtocolError,
 } from "./hostProtocolClient.ts";
 import type {
+  PikeExecutionPolicySpecWire,
   PikeHistoryProjection,
   PikeInboundEventFrame,
   PikeSessionSpecWire,
 } from "./hostProtocolSchema.ts";
+import {
+  buildPikeExplicitMcpServers,
+  buildPikeMcpSessionBundle,
+  diffPikeMcpServerSpecs,
+  extractMcpHeadersForServer,
+  indexPikeMcpServers,
+  type PikeMcpSessionBundle,
+} from "./mcpInjection.ts";
 import { PikeTurnProjector } from "./projection.ts";
+import {
+  PIKE_T3_MCP_SERVER_NAME,
+  buildMcpElicitationHostResult,
+  buildPikeExecutionPolicySpec,
+  buildToolApprovalHostResult,
+  decodePikeMcpAuthRefreshPayload,
+  decodePikeMcpElicitationPayload,
+  decodePikeToolApprovalPayload,
+  describeMcpElicitationOptions,
+  describeToolApproval,
+  serializeExecutionPolicyKey,
+} from "./safety.ts";
 
 export const PIKE_PROVIDER = ProviderDriverKind.make("pike");
 const DEFAULT_PIKE_SETTINGS = Schema.decodeSync(PikeSettings)({});
 const DEFAULT_HISTORY_PROJECTION: PikeHistoryProjection = "metadata_only";
+const DEFAULT_MCP_AUTH_REFRESH_TIMEOUT_MS = 5_000;
 
 const POST_GENESIS_CODEMODE_REJECT_REASON =
   "Codemode cannot change after turn 1 because Pike freezes tool declarations at Session Genesis to preserve prompt KV caching. Start a new thread to change codemode.";
@@ -199,6 +223,8 @@ function buildPikeSessionSpec(input: {
   readonly settings: PikeSettings;
   readonly modelSelection: ModelSelection;
   readonly cwd: string;
+  readonly executionPolicy: PikeExecutionPolicySpecWire;
+  readonly mcpBundle: PikeMcpSessionBundle;
   readonly historyProjection: PikeHistoryProjection;
   readonly resumeLocator?: string;
 }): PikeSessionSpecWire {
@@ -223,7 +249,20 @@ function buildPikeSessionSpec(input: {
     ...(cacheRetention && cacheRetention.length > 0 ? { cache_retention: cacheRetention } : {}),
     ...(promptCacheScope !== undefined ? { prompt_cache_scope: promptCacheScope } : {}),
     ...(codemode !== undefined ? { codemode } : {}),
+    execution_policy: input.executionPolicy,
     ...(trustOverride !== undefined ? { project_trust_override: trustOverride } : {}),
+    ...(input.mcpBundle.disabledSkills.length > 0
+      ? { disabled_skills: input.mcpBundle.disabledSkills }
+      : {}),
+    mcp_mode: "discover_config",
+    ...(input.mcpBundle.explicitMcpServers.length > 0
+      ? { explicit_mcp_servers: input.mcpBundle.explicitMcpServers }
+      : {}),
+    ...(input.mcpBundle.hostInstructions !== undefined
+      ? { host_instructions: input.mcpBundle.hostInstructions }
+      : {}),
+    host_system_suffix: input.mcpBundle.hostSystemSuffix,
+    shell_env: input.mcpBundle.shellEnv,
     allow_interactions: true,
     async_mcp_startup: true,
     history_projection: input.historyProjection,
@@ -266,15 +305,39 @@ function planPikeSelectionTransition(
   return { type: "apply_on_next_turn" };
 }
 
+export class PikeMcpAuthRefreshError extends Schema.TaggedError<
+  PikeMcpAuthRefreshError,
+  { readonly brand: unique symbol }
+>()("PikeMcpAuthRefreshError", {
+  detail: Schema.String,
+}) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+export interface PikeMcpAuthRefreshInput {
+  readonly threadId: ThreadId;
+  readonly serverName: string;
+  readonly httpStatus: number;
+}
+
 export interface MakePikeAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: PikeSettings;
   readonly environment: NodeJS.ProcessEnv;
   readonly daemonSupervisor?: PikeDaemonSupervisor;
   readonly historyProjection?: PikeHistoryProjection;
+  readonly mcpAuthRefreshTimeoutMs?: number;
+  readonly refreshMcpAuthHeaders?: (
+    input: PikeMcpAuthRefreshInput,
+  ) => Effect.Effect<Readonly<Record<string, string>> | undefined, PikeMcpAuthRefreshError>;
 }
 
-export type PikeAdapterV2DriverEnv = IdAllocator.IdAllocatorV2 | ProviderHost.ProviderHost;
+export type PikeAdapterV2DriverEnv =
+  | IdAllocator.IdAllocatorV2
+  | McpProviderSessions.McpProviderSessions
+  | ProviderHost.ProviderHost;
 
 export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
   options: MakePikeAdapterV2Options,
@@ -284,8 +347,12 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
   PikeAdapterV2DriverEnv | Scope.Scope
 > {
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
+  const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const host = yield* ProviderHost.ProviderHost;
   const homeDir = yield* HostProcess.HomeDirectory;
+
+  // Register that Pike displays T3 Code's own MCP approval elicitations natively.
+  yield* mcpSessions.showsApprovalRequests(options.instanceId);
 
   const effectiveSettings: PikeSettings = {
     ...options.settings,
@@ -394,10 +461,19 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
     openSession: Effect.fn("PikeAdapterV2.openSession")(function* (sessionInput) {
       const cwd = sessionInput.runtimePolicy.cwd ?? host.paths.cwd;
       const daemonKey = buildDaemonSessionKey(options.instanceId, sessionInput.threadId);
+      const initialExecutionPolicy = buildPikeExecutionPolicySpec(sessionInput.runtimePolicy, cwd);
+      const initialMcpConfig = yield* mcpSessions.read(sessionInput.threadId);
+      const initialMcpBundle = buildPikeMcpSessionBundle({
+        threadId: sessionInput.threadId,
+        runtimePolicy: sessionInput.runtimePolicy,
+        mcpConfig: initialMcpConfig,
+      });
       const initialSpec = buildPikeSessionSpec({
         settings: effectiveSettings,
         modelSelection: sessionInput.modelSelection,
         cwd,
+        executionPolicy: initialExecutionPolicy,
+        mcpBundle: initialMcpBundle,
         historyProjection: defaultProjection,
         ...(sessionInput.initialNativeThreadId !== undefined
           ? { resumeLocator: sessionInput.initialNativeThreadId }
@@ -424,12 +500,20 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
       liveSessions.set(sessionInput.providerSessionId, genesisEntry);
 
       let currentSelection = sessionInput.modelSelection;
+      let currentRuntimePolicy = sessionInput.runtimePolicy;
       let currentCwd = handshake.cwd || cwd;
+      let appliedExecutionPolicyKey = serializeExecutionPolicyKey(initialExecutionPolicy);
+      let appliedMcpServers = indexPikeMcpServers(initialMcpBundle.explicitMcpServers);
       let appliedThinking = handshake.snapshot.thinking_level;
       let appliedCacheRetention = handshake.snapshot.cache_retention;
       let appliedPromptCacheScope = handshake.snapshot.prompt_cache_scope;
       let pendingModelSwitch: string | undefined;
       let sessionClosed = false;
+      const activeAuthRefreshFibers = new Map<string, Fiber.Fiber<void, never>>();
+      const pendingAuthRefreshIds = new Set<string>();
+      const authRefreshTimeoutMs =
+        options.mcpAuthRefreshTimeoutMs ?? DEFAULT_MCP_AUTH_REFRESH_TIMEOUT_MS;
+      const runtimeScope = yield* Effect.scope;
 
       const emitEvent = (event: ProviderAdapter.ProviderAdapterV2Event): Effect.Effect<void> =>
         Queue.offer(eventsQueue, event).pipe(Effect.asVoid, Effect.ignore);
@@ -502,8 +586,245 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           }
           return;
         }
-        // Bidirectional `host_request` (tool_approval, mcp_elicitation, mcp_auth_refresh)
-        // and `event: "interaction_cancelled"` arrive here in order for safety handlers.
+        if (frame.type === "event" && frame.event === "interaction_cancelled") {
+          pendingAuthRefreshIds.delete(frame.request_id);
+          const authFiber = activeAuthRefreshFibers.get(frame.request_id);
+          if (authFiber !== undefined) {
+            activeAuthRefreshFibers.delete(frame.request_id);
+            yield* Fiber.interrupt(authFiber).pipe(Effect.ignore);
+          }
+          const cancelled = projector.cancelInteraction({
+            hostRequestId: frame.request_id,
+            ...(frame.interaction_id !== undefined ? { interactionId: frame.interaction_id } : {}),
+            status: "cancelled",
+            now,
+          });
+          yield* emitEvents(cancelled);
+          return;
+        }
+        if (frame.type === "host_request") {
+          if (frame.kind === "mcp_auth_refresh") {
+            const parsed = decodePikeMcpAuthRefreshPayload(frame.payload);
+            if (parsed._tag === "None") {
+              yield* client
+                .sendHostResponse({
+                  id: frame.id,
+                  ok: true,
+                  result: {
+                    refreshed: false,
+                    error_message: "Malformed mcp_auth_refresh host_request payload.",
+                  },
+                })
+                .pipe(Effect.ignore);
+              return;
+            }
+            const { server_name: serverName, http_status: httpStatus } = parsed.value;
+            const hostRequestId = frame.id;
+            pendingAuthRefreshIds.add(hostRequestId);
+            const refreshTask = Effect.gen(function* () {
+              const lookupHeaders: Effect.Effect<
+                Readonly<Record<string, string>> | undefined,
+                PikeMcpAuthRefreshError
+              > =
+                options.refreshMcpAuthHeaders !== undefined
+                  ? options.refreshMcpAuthHeaders({
+                      threadId: sessionInput.threadId,
+                      serverName,
+                      httpStatus,
+                    })
+                  : mcpSessions
+                      .read(sessionInput.threadId)
+                      .pipe(Effect.map((cfg) => extractMcpHeadersForServer(cfg, serverName)));
+
+              const timedOutcome = yield* lookupHeaders.pipe(
+                Effect.timeoutOption(Duration.millis(authRefreshTimeoutMs)),
+                Effect.match({
+                  onFailure: (error) => ({
+                    ok: false as const,
+                    errorMessage:
+                      error.message.trim().length > 0
+                        ? error.message.trim()
+                        : `MCP auth refresh failed for '${serverName}'.`,
+                  }),
+                  onSuccess: (opt) =>
+                    opt._tag === "None"
+                      ? {
+                          ok: false as const,
+                          errorMessage: `MCP auth refresh timed out for '${serverName}' after ${authRefreshTimeoutMs} ms.`,
+                        }
+                      : { ok: true as const, headers: opt.value },
+                }),
+              );
+
+              if (sessionClosed || !pendingAuthRefreshIds.has(hostRequestId)) {
+                return;
+              }
+
+              if (
+                timedOutcome.ok &&
+                timedOutcome.headers !== undefined &&
+                Object.keys(timedOutcome.headers).length > 0
+              ) {
+                const existingSpec = appliedMcpServers.get(serverName);
+                if (existingSpec !== undefined && existingSpec.transport === "http") {
+                  appliedMcpServers.set(serverName, {
+                    ...existingSpec,
+                    headers: { ...timedOutcome.headers },
+                  });
+                }
+                yield* client
+                  .sendHostResponse({
+                    id: hostRequestId,
+                    ok: true,
+                    result: {
+                      refreshed: true,
+                      headers: timedOutcome.headers,
+                    },
+                  })
+                  .pipe(Effect.ignore);
+              } else {
+                yield* client
+                  .sendHostResponse({
+                    id: hostRequestId,
+                    ok: true,
+                    result: {
+                      refreshed: false,
+                      error_message: timedOutcome.ok
+                        ? `No refreshed credentials available for MCP server '${serverName}'.`
+                        : timedOutcome.errorMessage,
+                    },
+                  })
+                  .pipe(Effect.ignore);
+              }
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  pendingAuthRefreshIds.delete(hostRequestId);
+                  activeAuthRefreshFibers.delete(hostRequestId);
+                }),
+              ),
+              Effect.ignoreCause,
+            );
+
+            const fiber = yield* Effect.forkIn(refreshTask, runtimeScope);
+            if (pendingAuthRefreshIds.has(hostRequestId)) {
+              activeAuthRefreshFibers.set(hostRequestId, fiber);
+            }
+            return;
+          }
+          if (frame.kind === "tool_approval") {
+            const parsed = decodePikeToolApprovalPayload(frame.payload);
+            if (parsed._tag === "None") {
+              yield* client
+                .sendHostResponse({
+                  id: frame.id,
+                  ok: false,
+                  error: "Malformed tool_approval host_request payload.",
+                })
+                .pipe(Effect.ignore);
+              return;
+            }
+            const payload = parsed.value;
+            const interactionId = frame.interaction_id ?? frame.id;
+            const described = describeToolApproval(payload);
+            const activeTurn = projector.state.activeTurn;
+            const allocatedId = yield* idAllocator.allocate
+              .runtimeRequest({
+                driver: PIKE_PROVIDER,
+                ...(activeTurn !== null ? { providerTurnId: activeTurn.providerTurn.id } : {}),
+                nativeRequestId: interactionId,
+              })
+              .pipe(Effect.option);
+            if (allocatedId._tag === "None") {
+              yield* client
+                .sendHostResponse({
+                  id: frame.id,
+                  ok: false,
+                  error: "Failed to allocate runtime request id.",
+                })
+                .pipe(Effect.ignore);
+              return;
+            }
+            const opened = projector.openInteraction({
+              requestId: allocatedId.value,
+              providerSessionId: sessionInput.providerSessionId,
+              fallbackThreadId: sessionInput.threadId,
+              hostRequestId: frame.id,
+              interactionId,
+              kind: "tool_approval",
+              requestKind: described.requestKind,
+              title: described.title,
+              prompt: described.prompt,
+              ...(described.reason !== undefined ? { reason: described.reason } : {}),
+              options: described.options,
+              supportsFeedback: true,
+              toolApprovalPayload: payload,
+              now,
+            });
+            yield* emitEvents(opened);
+            return;
+          }
+          if (frame.kind === "mcp_elicitation") {
+            const parsed = decodePikeMcpElicitationPayload(frame.payload);
+            if (parsed._tag === "None") {
+              yield* client
+                .sendHostResponse({
+                  id: frame.id,
+                  ok: true,
+                  result: { action: "cancel" },
+                })
+                .pipe(Effect.ignore);
+              return;
+            }
+            const payload = parsed.value;
+            const interactionId = frame.interaction_id ?? frame.id;
+            const ownRequest =
+              payload.server_name === PIKE_T3_MCP_SERVER_NAME
+                ? yield* mcpSessions.findApprovalRequest(sessionInput.threadId, payload.message)
+                : undefined;
+            const activeTurn = projector.state.activeTurn;
+            const allocatedId = yield* idAllocator.allocate
+              .runtimeRequest({
+                driver: PIKE_PROVIDER,
+                ...(activeTurn !== null ? { providerTurnId: activeTurn.providerTurn.id } : {}),
+                nativeRequestId: interactionId,
+              })
+              .pipe(Effect.option);
+            if (allocatedId._tag === "None") {
+              yield* client
+                .sendHostResponse({
+                  id: frame.id,
+                  ok: true,
+                  result: { action: "cancel" },
+                })
+                .pipe(Effect.ignore);
+              return;
+            }
+            const opened = projector.openInteraction({
+              requestId: allocatedId.value,
+              providerSessionId: sessionInput.providerSessionId,
+              fallbackThreadId: sessionInput.threadId,
+              hostRequestId: frame.id,
+              interactionId,
+              kind: "mcp_elicitation",
+              requestKind: "mcp-elicitation",
+              title: ownRequest !== undefined ? "Approval required" : payload.server_name,
+              prompt: payload.message,
+              ...(ownRequest === undefined
+                ? { appName: payload.server_name }
+                : ownRequest.pushHooks !== undefined
+                  ? { pushHooks: ownRequest.pushHooks }
+                  : {}),
+              options: describeMcpElicitationOptions(),
+              supportsFeedback: false,
+              mcpElicitationPayload: payload,
+              ...(ownRequest !== undefined ? { ownT3ApprovalMessage: payload.message } : {}),
+              now,
+            });
+            yield* emitEvents(opened);
+            return;
+          }
+        }
       });
 
       const onPumpFailure = Effect.fn("PikeAdapterV2.onPumpFailure")(function* (
@@ -540,10 +861,23 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
 
       let pumpFiber = yield* startEventPump(client);
 
+      const cancelAllAuthRefreshes = Effect.gen(function* () {
+        pendingAuthRefreshIds.clear();
+        const fibers = Array.from(activeAuthRefreshFibers.values());
+        activeAuthRefreshFibers.clear();
+        yield* Effect.forEach(fibers, (fiber) => Fiber.interrupt(fiber).pipe(Effect.ignore), {
+          concurrency: "unbounded",
+          discard: true,
+        });
+      });
+
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
           sessionClosed = true;
           liveSessions.delete(sessionInput.providerSessionId);
+          yield* cancelAllAuthRefreshes;
+          const closeNow = yield* DateTime.now;
+          yield* emitEvents(projector.settleAllPendingInteractions("cancelled", closeNow));
           yield* client.close.pipe(Effect.ignore);
           yield* Fiber.interrupt(pumpFiber).pipe(Effect.ignore);
           yield* Queue.end(eventsQueue).pipe(Effect.ignore);
@@ -701,18 +1035,72 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         };
       };
 
-      const runtimeScope = yield* Effect.scope;
+      const syncExecutionPolicy = Effect.fn("PikeAdapterV2.syncExecutionPolicy")(function* (
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+      ) {
+        currentRuntimePolicy = runtimePolicy;
+        const targetPolicy = buildPikeExecutionPolicySpec(runtimePolicy, currentCwd);
+        const nextKey = serializeExecutionPolicyKey(targetPolicy);
+        if (nextKey === appliedExecutionPolicyKey) {
+          return;
+        }
+        yield* client.setExecutionPolicy(targetPolicy).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: PIKE_PROVIDER,
+                detail: cause.message,
+                cause,
+              }),
+          ),
+        );
+        appliedExecutionPolicyKey = nextKey;
+      });
+
+      const syncMcpServers = Effect.fn("PikeAdapterV2.syncMcpServers")(function* () {
+        const latestConfig = yield* mcpSessions.read(sessionInput.threadId);
+        const nextServers = indexPikeMcpServers(buildPikeExplicitMcpServers(latestConfig));
+        const operations = diffPikeMcpServerSpecs(appliedMcpServers, nextServers);
+        if (operations.length === 0) {
+          return;
+        }
+        yield* client.reconcileMcpServers(operations).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: PIKE_PROVIDER,
+                detail: cause.message,
+                cause,
+              }),
+          ),
+        );
+        appliedMcpServers = nextServers;
+      });
 
       const reattachForWorkspaceChange = Effect.fn("PikeAdapterV2.reattachForWorkspaceChange")(
-        function* (targetCwd: string, selection: ModelSelection) {
+        function* (
+          targetCwd: string,
+          selection: ModelSelection,
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+        ) {
+          yield* cancelAllAuthRefreshes;
           yield* client.close.pipe(Effect.ignore);
           yield* Fiber.interrupt(pumpFiber).pipe(Effect.ignore);
           yield* supervisor.closeSession(daemonKey, { force: true }).pipe(Effect.ignore);
 
+          const executionPolicy = buildPikeExecutionPolicySpec(runtimePolicy, targetCwd);
+          const mcpConfig = yield* mcpSessions.read(sessionInput.threadId);
+          const mcpBundle = buildPikeMcpSessionBundle({
+            threadId: sessionInput.threadId,
+            runtimePolicy,
+            mcpConfig,
+          });
           const spec = buildPikeSessionSpec({
             settings: effectiveSettings,
             modelSelection: selection,
             cwd: targetCwd,
+            executionPolicy,
+            mcpBundle,
             historyProjection: defaultProjection,
             ...(projector.state.sessionLocator.length > 0
               ? { resumeLocator: projector.state.sessionLocator }
@@ -727,9 +1115,14 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           client = reattached.client;
           handshake = reattached.handshake;
           currentCwd = handshake.cwd || targetCwd;
+          currentRuntimePolicy = runtimePolicy;
+          appliedExecutionPolicyKey = serializeExecutionPolicyKey(executionPolicy);
+          appliedMcpServers = indexPikeMcpServers(mcpBundle.explicitMcpServers);
           projector.state.cwd = currentCwd;
           projector.state.hasCommittedGenesis = handshake.snapshot.has_committed_genesis;
           genesisEntry.hasCommittedGenesis = handshake.snapshot.has_committed_genesis;
+          const reattachNow = yield* DateTime.now;
+          yield* emitEvents(projector.applySnapshot(handshake.snapshot, reattachNow));
           pumpFiber = yield* startEventPump(client).pipe(Scope.provide(runtimeScope));
         },
       );
@@ -763,7 +1156,10 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         ensureThread: Effect.fn("PikeAdapterV2.ensureThread")(function* (input) {
           const targetCwd = input.runtimePolicy.cwd ?? currentCwd;
           if (targetCwd !== currentCwd) {
-            yield* reattachForWorkspaceChange(targetCwd, input.modelSelection);
+            yield* reattachForWorkspaceChange(targetCwd, input.modelSelection, input.runtimePolicy);
+          } else {
+            yield* syncExecutionPolicy(input.runtimePolicy);
+            yield* syncMcpServers();
           }
           const ensureNow = yield* DateTime.now;
           const thread = makeProviderThreadRecord({
@@ -777,12 +1173,19 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           return thread;
         }),
         resumeThread: Effect.fn("PikeAdapterV2.resumeThread")(function* (input) {
-          const targetCwd = input.runtimePolicy?.cwd ?? currentCwd;
+          const targetPolicy = input.runtimePolicy ?? currentRuntimePolicy;
+          const targetCwd = targetPolicy.cwd ?? currentCwd;
           const targetSelection = input.modelSelection ?? currentSelection;
           if (targetCwd !== currentCwd) {
-            yield* reattachForWorkspaceChange(targetCwd, targetSelection);
-          } else if (input.modelSelection !== undefined) {
-            yield* applyLiveSelectionOptions(currentSelection, input.modelSelection, true);
+            yield* reattachForWorkspaceChange(targetCwd, targetSelection, targetPolicy);
+          } else {
+            if (input.runtimePolicy !== undefined) {
+              yield* syncExecutionPolicy(input.runtimePolicy);
+            }
+            yield* syncMcpServers();
+            if (input.modelSelection !== undefined) {
+              yield* applyLiveSelectionOptions(currentSelection, input.modelSelection, true);
+            }
           }
           const resumeNow = yield* DateTime.now;
           const thread = makeProviderThreadRecord({
@@ -797,6 +1200,20 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           if (pendingModelSwitch !== undefined && projector.state.activeTurn === null) {
             yield* executeDeferredModelSwitch();
           }
+          yield* syncExecutionPolicy(input.runtimePolicy).pipe(
+            Effect.andThen(syncMcpServers()),
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: PIKE_PROVIDER,
+                  threadId: input.threadId,
+                  providerThreadId: input.providerThread.id,
+                  runId: input.runId,
+                  refusedBeforePrompt: true,
+                  cause,
+                }),
+            ),
+          );
           yield* applyLiveSelectionOptions(currentSelection, input.modelSelection, true).pipe(
             Effect.mapError(
               (cause) =>
@@ -840,6 +1257,20 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           if (pendingModelSwitch !== undefined && projector.state.activeTurn === null) {
             yield* executeDeferredModelSwitch();
           }
+          yield* syncExecutionPolicy(input.runtimePolicy).pipe(
+            Effect.andThen(syncMcpServers()),
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterTurnStartError({
+                  driver: PIKE_PROVIDER,
+                  threadId: input.threadId,
+                  providerThreadId: input.providerThread.id,
+                  runId: input.runId,
+                  refusedBeforePrompt: true,
+                  cause,
+                }),
+            ),
+          );
           const turnNow = yield* DateTime.now;
           const result = yield* client.resumeRun().pipe(
             Effect.mapError(
@@ -918,22 +1349,93 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         unloadThread: Effect.fn("PikeAdapterV2.unloadThread")(function* (input) {
           sessionClosed = true;
           liveSessions.delete(sessionInput.providerSessionId);
+          yield* cancelAllAuthRefreshes;
+          const unloadNow = yield* DateTime.now;
+          yield* emitEvents(projector.settleAllPendingInteractions("cancelled", unloadNow));
           yield* client.close.pipe(Effect.ignore);
           yield* Fiber.interrupt(pumpFiber).pipe(Effect.ignore);
           if (input.archive === true || input.awaitClosed === true) {
             yield* supervisor.closeSession(daemonKey, { force: true }).pipe(Effect.ignore);
           }
         }),
-        respondToRuntimeRequest: ({ requestId }) =>
-          Effect.fail(
-            new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
-              driver: PIKE_PROVIDER,
-              requestId,
-              cause: new Error(
-                "Pike interactive approval and elicitation responses are not wired in this adapter build.",
-              ),
-            }),
-          ),
+        respondToRuntimeRequest: Effect.fn("PikeAdapterV2.respondToRuntimeRequest")(
+          function* (input) {
+            const pending = projector.getPendingInteraction(input.requestId);
+            if (pending === undefined) {
+              return yield* new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+                driver: PIKE_PROVIDER,
+                requestId: input.requestId,
+                cause: new Error(`No pending Pike runtime request for id '${input.requestId}'.`),
+              });
+            }
+
+            const sendError = (cause: unknown) =>
+              new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
+                driver: PIKE_PROVIDER,
+                requestId: input.requestId,
+                cause,
+              });
+
+            if (pending.kind === "tool_approval" && pending.toolApprovalPayload !== undefined) {
+              const result = buildToolApprovalHostResult(pending.toolApprovalPayload, input);
+              if (pending.hostRequestId !== undefined) {
+                yield* client
+                  .sendHostResponse({
+                    id: pending.hostRequestId,
+                    ok: true,
+                    result,
+                  })
+                  .pipe(Effect.mapError(sendError));
+              } else {
+                yield* client
+                  .resolveInteraction({
+                    interaction_id: pending.interactionId,
+                    kind: "tool_approval",
+                    ...result,
+                  })
+                  .pipe(Effect.mapError(sendError));
+              }
+            } else if (
+              pending.kind === "mcp_elicitation" &&
+              pending.mcpElicitationPayload !== undefined
+            ) {
+              const result = buildMcpElicitationHostResult(pending.mcpElicitationPayload, input);
+              if (pending.ownT3ApprovalMessage !== undefined) {
+                yield* mcpSessions.answerApprovalRequests(
+                  pending.threadId,
+                  pending.ownT3ApprovalMessage,
+                  result["action"] === "accept",
+                );
+              }
+              if (pending.hostRequestId !== undefined) {
+                yield* client
+                  .sendHostResponse({
+                    id: pending.hostRequestId,
+                    ok: true,
+                    result,
+                  })
+                  .pipe(Effect.mapError(sendError));
+              } else {
+                yield* client
+                  .resolveInteraction({
+                    interaction_id: pending.interactionId,
+                    kind: "mcp_elicitation",
+                    ...result,
+                  })
+                  .pipe(Effect.mapError(sendError));
+              }
+            } else {
+              return yield* sendError(
+                new Error(`Unsupported pending Pike interaction kind '${pending.kind}'.`),
+              );
+            }
+
+            const resolvedNow = yield* DateTime.now;
+            yield* emitEvents(
+              projector.resolveInteractionLocally(input.requestId, input, resolvedNow),
+            );
+          },
+        ),
         readThreadSnapshot: ({ providerThread }) =>
           Effect.fail(
             new ProviderAdapter.ProviderAdapterReadThreadSnapshotError({

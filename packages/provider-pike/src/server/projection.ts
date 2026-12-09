@@ -10,8 +10,15 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ProviderTurnTokenUsage,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2TurnItem,
+  type ProviderApprovalDecision,
+  type ProviderApprovalOption,
+  type ProviderApprovalPushHooks,
+  type ProviderRequestKind,
+  type ProviderSessionId,
   type RunId,
+  type RuntimeRequestId,
   type ThreadId,
   type ThreadTokenUsageSnapshot,
   type TurnItemId,
@@ -27,9 +34,16 @@ import type {
   PikeConversationRecordWire,
   PikeReadModelPatchWire,
   PikeReadModelSnapshotWire,
+  PikeReadResourcesWire,
   PikeTurnBilledUsageWire,
   PikeTurnTelemetryWire,
 } from "./hostProtocolSchema.ts";
+import {
+  formatUndecidedProjectTrustNotice,
+  type PikeMcpElicitationPayloadWire,
+  type PikeProjectTrustNotice,
+  type PikeToolApprovalPayloadWire,
+} from "./safety.ts";
 
 const decodeJsonUnknown = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -254,6 +268,20 @@ export interface ActivePikeTurnContext {
   latestBilledUsage: PikeTurnBilledUsageWire | undefined;
 }
 
+export interface PendingPikeInteraction {
+  readonly requestId: RuntimeRequestId;
+  readonly hostRequestId?: string;
+  readonly interactionId: string;
+  readonly kind: "tool_approval" | "mcp_elicitation";
+  readonly threadId: ThreadId;
+  readonly node: OrchestrationV2ExecutionNode;
+  readonly turnItem: Extract<OrchestrationV2TurnItem, { type: "approval_request" }>;
+  readonly runtimeRequest: OrchestrationV2RuntimeRequest;
+  readonly toolApprovalPayload?: PikeToolApprovalPayloadWire;
+  readonly mcpElicitationPayload?: PikeMcpElicitationPayloadWire;
+  readonly ownT3ApprovalMessage?: string;
+}
+
 export interface PikeProjectionState {
   hasCommittedGenesis: boolean;
   activeModel: string;
@@ -265,6 +293,11 @@ export interface PikeProjectionState {
   contextWindowByModel: Map<string, number>;
   providerThread: OrchestrationV2ProviderThread | null;
   activeTurn: ActivePikeTurnContext | null;
+  readonly pendingInteractionsByRequestId: Map<string, PendingPikeInteraction>;
+  readonly requestIdByInteractionId: Map<string, string>;
+  readonly requestIdByHostRequestId: Map<string, string>;
+  readonly emittedTrustNoticeKeys: Set<string>;
+  pendingTrustNotice: PikeProjectTrustNotice | null;
 }
 
 export interface PikeProjectorHooks {
@@ -310,7 +343,75 @@ export class PikeTurnProjector {
       contextWindowByModel: contextWindows,
       providerThread: null,
       activeTurn: null,
+      pendingInteractionsByRequestId: new Map(),
+      requestIdByInteractionId: new Map(),
+      requestIdByHostRequestId: new Map(),
+      emittedTrustNoticeKeys: new Set(),
+      pendingTrustNotice: null,
     };
+    this.queueTrustNoticeIfNeeded(input.initialSnapshot.cwd, input.initialSnapshot.resources);
+  }
+
+  private queueTrustNoticeIfNeeded(cwd: string, resources: PikeReadResourcesWire): void {
+    const notice = formatUndecidedProjectTrustNotice(cwd, resources);
+    if (notice === undefined) {
+      this.state.pendingTrustNotice = null;
+      return;
+    }
+    if (this.state.emittedTrustNoticeKeys.has(notice.key)) {
+      return;
+    }
+    this.state.pendingTrustNotice = notice;
+  }
+
+  private flushPendingTrustNotice(
+    turn: ActivePikeTurnContext,
+    now: DateTime.Utc,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const notice = this.state.pendingTrustNotice;
+    if (notice === null) return [];
+    this.state.pendingTrustNotice = null;
+    if (this.state.emittedTrustNoticeKeys.has(notice.key)) return [];
+    this.state.emittedTrustNoticeKeys.add(notice.key);
+
+    const nativeItemId = `project-trust-notice:${turn.providerTurn.id}:${this.state.emittedTrustNoticeKeys.size}`;
+    const itemId = this.idAllocator.derive.turnItemFromProviderItem({
+      driver: this.driver,
+      nativeItemId,
+    });
+    const nodeId = this.idAllocator.derive.nodeFromProviderItem({
+      driver: this.driver,
+      nativeItemId,
+    });
+    const ordinal = turn.nextOrdinal;
+    turn.nextOrdinal += 1;
+
+    return [
+      this.makeNodeEvent(turn, nodeId, "system", "completed", nativeItemId, now, now),
+      {
+        type: "turn_item.updated",
+        driver: this.driver,
+        turnItem: {
+          id: itemId,
+          threadId: turn.threadId,
+          runId: turn.runId,
+          nodeId,
+          providerThreadId: turn.providerThread.id,
+          providerTurnId: turn.providerTurn.id,
+          nativeItemRef: this.strongRef(nativeItemId),
+          parentItemId: null,
+          ordinal,
+          status: "completed",
+          title: notice.title,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "system_notice",
+          level: "warning",
+          message: notice.message,
+        },
+      },
+    ];
   }
 
   private strongRef(nativeId: string): OrchestrationV2ProviderRef {
@@ -319,6 +420,288 @@ export class PikeTurnProjector {
 
   setProviderThread(providerThread: OrchestrationV2ProviderThread): void {
     this.state.providerThread = providerThread;
+  }
+
+  getPendingInteraction(requestId: RuntimeRequestId): PendingPikeInteraction | undefined {
+    return this.state.pendingInteractionsByRequestId.get(String(requestId));
+  }
+
+  hasPendingInteractionForId(interactionId: string): boolean {
+    return this.state.requestIdByInteractionId.has(interactionId);
+  }
+
+  private deletePendingInteraction(pending: PendingPikeInteraction): void {
+    this.state.pendingInteractionsByRequestId.delete(String(pending.requestId));
+    this.state.requestIdByInteractionId.delete(pending.interactionId);
+    if (pending.hostRequestId !== undefined) {
+      this.state.requestIdByHostRequestId.delete(pending.hostRequestId);
+    }
+  }
+
+  openInteraction(input: {
+    readonly requestId: RuntimeRequestId;
+    readonly providerSessionId: ProviderSessionId;
+    readonly fallbackThreadId: ThreadId;
+    readonly hostRequestId?: string;
+    readonly interactionId: string;
+    readonly kind: "tool_approval" | "mcp_elicitation";
+    readonly requestKind: ProviderRequestKind;
+    readonly title: string;
+    readonly prompt: string;
+    readonly reason?: string;
+    readonly appName?: string;
+    readonly pushHooks?: ProviderApprovalPushHooks;
+    readonly options: ReadonlyArray<ProviderApprovalOption>;
+    readonly supportsFeedback: boolean;
+    readonly toolApprovalPayload?: PikeToolApprovalPayloadWire;
+    readonly mcpElicitationPayload?: PikeMcpElicitationPayloadWire;
+    readonly ownT3ApprovalMessage?: string;
+    readonly now: DateTime.Utc;
+  }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const existingRequestId = this.state.requestIdByInteractionId.get(input.interactionId);
+    if (existingRequestId !== undefined) {
+      const existing = this.state.pendingInteractionsByRequestId.get(existingRequestId);
+      if (
+        existing !== undefined &&
+        input.hostRequestId !== undefined &&
+        existing.hostRequestId === undefined
+      ) {
+        const updated: PendingPikeInteraction = {
+          ...existing,
+          hostRequestId: input.hostRequestId,
+        };
+        this.state.pendingInteractionsByRequestId.set(existingRequestId, updated);
+        this.state.requestIdByHostRequestId.set(input.hostRequestId, existingRequestId);
+      }
+      return [];
+    }
+
+    const turn = this.state.activeTurn;
+    const threadId =
+      turn?.threadId ?? this.state.providerThread?.appThreadId ?? input.fallbackThreadId;
+    const providerThreadId = turn?.providerThread.id ?? this.state.providerThread?.id ?? null;
+    const providerTurnId = turn?.providerTurn.id ?? null;
+    const runId = turn?.runId ?? null;
+    const nodeId = this.idAllocator.derive.approvalNode({ requestId: input.requestId });
+    const itemId = this.idAllocator.derive.approvalTurnItem({ requestId: input.requestId });
+    const nativeId = input.interactionId || input.hostRequestId || String(input.requestId);
+    const ordinal = turn !== null ? turn.nextOrdinal : 0;
+    if (turn !== null) {
+      turn.nextOrdinal += 1;
+    }
+
+    const node: OrchestrationV2ExecutionNode = {
+      id: nodeId,
+      threadId,
+      runId,
+      parentNodeId: turn?.rootNodeId ?? null,
+      rootNodeId: turn?.rootNodeId ?? nodeId,
+      kind: "approval_request",
+      status: "waiting",
+      countsForRun: false,
+      providerThreadId,
+      providerTurnId,
+      nativeItemRef: this.strongRef(nativeId),
+      runtimeRequestId: input.requestId,
+      checkpointScopeId: null,
+      startedAt: input.now,
+      completedAt: null,
+    };
+
+    const runtimeRequest: OrchestrationV2RuntimeRequest = {
+      id: input.requestId,
+      nodeId,
+      providerTurnId,
+      nativeRequestRef: this.strongRef(nativeId),
+      kind: input.requestKind,
+      status: "pending",
+      responseCapability: {
+        type: "live",
+        providerSessionId: input.providerSessionId,
+        ...(input.supportsFeedback ? { supportsFeedback: true } : {}),
+      },
+      createdAt: input.now,
+      resolvedAt: null,
+    };
+
+    const turnItem: Extract<OrchestrationV2TurnItem, { type: "approval_request" }> = {
+      id: itemId,
+      threadId,
+      runId,
+      nodeId,
+      providerThreadId,
+      providerTurnId,
+      nativeItemRef: this.strongRef(nativeId),
+      parentItemId: null,
+      ordinal,
+      status: "waiting",
+      title: input.title,
+      startedAt: input.now,
+      completedAt: null,
+      updatedAt: input.now,
+      type: "approval_request",
+      requestId: input.requestId,
+      requestKind: input.requestKind,
+      prompt: input.prompt,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      ...(input.appName !== undefined ? { appName: input.appName } : {}),
+      ...(input.pushHooks !== undefined ? { pushHooks: input.pushHooks } : {}),
+      options: [...input.options],
+    };
+
+    const pending: PendingPikeInteraction = {
+      requestId: input.requestId,
+      ...(input.hostRequestId !== undefined ? { hostRequestId: input.hostRequestId } : {}),
+      interactionId: input.interactionId,
+      kind: input.kind,
+      threadId,
+      node,
+      turnItem,
+      runtimeRequest,
+      ...(input.toolApprovalPayload !== undefined
+        ? { toolApprovalPayload: input.toolApprovalPayload }
+        : {}),
+      ...(input.mcpElicitationPayload !== undefined
+        ? { mcpElicitationPayload: input.mcpElicitationPayload }
+        : {}),
+      ...(input.ownT3ApprovalMessage !== undefined
+        ? { ownT3ApprovalMessage: input.ownT3ApprovalMessage }
+        : {}),
+    };
+
+    const key = String(input.requestId);
+    this.state.pendingInteractionsByRequestId.set(key, pending);
+    this.state.requestIdByInteractionId.set(input.interactionId, key);
+    if (input.hostRequestId !== undefined) {
+      this.state.requestIdByHostRequestId.set(input.hostRequestId, key);
+    }
+
+    return [
+      { type: "node.updated", driver: this.driver, node },
+      {
+        type: "runtime_request.updated",
+        driver: this.driver,
+        threadId,
+        runtimeRequest,
+      },
+      { type: "turn_item.updated", driver: this.driver, turnItem },
+    ];
+  }
+
+  resolveInteractionLocally(
+    requestId: RuntimeRequestId,
+    input: Pick<
+      ProviderAdapter.ProviderAdapterV2RuntimeRequestResponseInput,
+      "decision" | "feedback" | "answers"
+    >,
+    now: DateTime.Utc,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const pending = this.state.pendingInteractionsByRequestId.get(String(requestId));
+    if (pending === undefined) return [];
+    this.deletePendingInteraction(pending);
+
+    const decision: ProviderApprovalDecision = input.decision ?? "cancel";
+    const itemStatus = decision === "cancel" ? ("cancelled" as const) : ("completed" as const);
+    const feedback = input.feedback?.trim();
+
+    return [
+      {
+        type: "node.updated",
+        driver: this.driver,
+        node: { ...pending.node, status: itemStatus, completedAt: now },
+      },
+      {
+        type: "turn_item.updated",
+        driver: this.driver,
+        turnItem: {
+          ...pending.turnItem,
+          status: itemStatus,
+          completedAt: now,
+          updatedAt: now,
+        },
+      },
+      {
+        type: "runtime_request.updated",
+        driver: this.driver,
+        threadId: pending.threadId,
+        runtimeRequest: {
+          ...pending.runtimeRequest,
+          status: "resolved",
+          resolvedAt: now,
+          decision,
+          ...(feedback && feedback.length > 0 ? { feedback } : {}),
+          ...(input.answers !== undefined ? { answers: input.answers } : {}),
+        },
+      },
+    ];
+  }
+
+  cancelInteraction(input: {
+    readonly hostRequestId?: string;
+    readonly interactionId?: string;
+    readonly status: "cancelled" | "expired";
+    readonly now: DateTime.Utc;
+  }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const requestKey =
+      (input.interactionId !== undefined
+        ? this.state.requestIdByInteractionId.get(input.interactionId)
+        : undefined) ??
+      (input.hostRequestId !== undefined
+        ? this.state.requestIdByHostRequestId.get(input.hostRequestId)
+        : undefined);
+    if (requestKey === undefined) return [];
+    const pending = this.state.pendingInteractionsByRequestId.get(requestKey);
+    if (pending === undefined) return [];
+    this.deletePendingInteraction(pending);
+    return this.buildSettledInteractionEvents(pending, input.status, input.now);
+  }
+
+  settleAllPendingInteractions(
+    status: "cancelled" | "expired",
+    now: DateTime.Utc,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    if (this.state.pendingInteractionsByRequestId.size === 0) return [];
+    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    for (const pending of Array.from(this.state.pendingInteractionsByRequestId.values())) {
+      this.deletePendingInteraction(pending);
+      events.push(...this.buildSettledInteractionEvents(pending, status, now));
+    }
+    return events;
+  }
+
+  private buildSettledInteractionEvents(
+    pending: PendingPikeInteraction,
+    status: "resolved" | "cancelled" | "expired",
+    now: DateTime.Utc,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const itemStatus = status === "resolved" ? ("completed" as const) : ("cancelled" as const);
+    return [
+      {
+        type: "node.updated",
+        driver: this.driver,
+        node: { ...pending.node, status: itemStatus, completedAt: now },
+      },
+      {
+        type: "turn_item.updated",
+        driver: this.driver,
+        turnItem: {
+          ...pending.turnItem,
+          status: itemStatus,
+          completedAt: now,
+          updatedAt: now,
+        },
+      },
+      {
+        type: "runtime_request.updated",
+        driver: this.driver,
+        threadId: pending.threadId,
+        runtimeRequest: {
+          ...pending.runtimeRequest,
+          status,
+          resolvedAt: now,
+        },
+      },
+    ];
   }
 
   beginTurn(input: {
@@ -378,18 +761,19 @@ export class PikeTurnProjector {
       latestBilledUsage: undefined,
     };
 
-    if (resolvedNativeId === null) {
-      return [];
-    }
-
-    return [
-      {
+    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    if (resolvedNativeId !== null) {
+      events.push({
         type: "provider_turn.updated",
         driver: this.driver,
         threadId: input.turnInput.threadId,
         providerTurn,
-      },
-    ];
+      });
+    }
+    if (this.state.activeTurn !== null) {
+      events.push(...this.flushPendingTrustNotice(this.state.activeTurn, input.now));
+    }
+    return events;
   }
 
   registerPendingSteer(input: {
@@ -432,10 +816,15 @@ export class PikeTurnProjector {
     for (const tid of snapshot.retained_turn_ids ?? []) {
       if (tid.trim().length > 0) this.state.retainedTurnIds.add(tid.trim());
     }
-    if (snapshot.context_occupancy !== undefined) {
-      return this.applyTelemetry(snapshot.context_occupancy, snapshot.turn_telemetry, now);
+    this.queueTrustNoticeIfNeeded(snapshot.cwd || this.state.cwd, snapshot.resources);
+    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    if (this.state.activeTurn !== null) {
+      events.push(...this.flushPendingTrustNotice(this.state.activeTurn, now));
     }
-    return [];
+    if (snapshot.context_occupancy !== undefined) {
+      events.push(...this.applyTelemetry(snapshot.context_occupancy, snapshot.turn_telemetry, now));
+    }
+    return events;
   }
 
   applyPatch(
@@ -850,6 +1239,30 @@ export class PikeTurnProjector {
         return this.applyTelemetry(patch.context_occupancy, patch.turn_telemetry, now);
       }
 
+      case "interaction_resolved": {
+        const requestKey = this.state.requestIdByInteractionId.get(patch.interaction_id);
+        if (requestKey === undefined) return [];
+        const pending = this.state.pendingInteractionsByRequestId.get(requestKey);
+        if (pending === undefined) return [];
+        this.deletePendingInteraction(pending);
+        const normalizedReason = patch.reason.trim().toLowerCase();
+        const status =
+          normalizedReason === "interrupted" ||
+          normalizedReason === "cancelled" ||
+          normalizedReason === "disconnected"
+            ? ("cancelled" as const)
+            : ("resolved" as const);
+        return this.buildSettledInteractionEvents(pending, status, now);
+      }
+
+      case "resources_reloaded": {
+        this.queueTrustNoticeIfNeeded(this.state.cwd, patch.resources);
+        if (this.state.activeTurn !== null) {
+          return this.flushPendingTrustNotice(this.state.activeTurn, now);
+        }
+        return [];
+      }
+
       case "run_finished": {
         return this.finishTurn(patch, now);
       }
@@ -1004,6 +1417,8 @@ export class PikeTurnProjector {
         status: "cancelled",
       });
     }
+    const pendingStatus = itemStatus === "failed" ? ("expired" as const) : ("cancelled" as const);
+    events.push(...this.settleAllPendingInteractions(pendingStatus, now));
     return events;
   }
 
@@ -1107,7 +1522,7 @@ export class PikeTurnProjector {
     now: DateTime.Utc,
   ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
     const turn = this.state.activeTurn;
-    if (turn === null) return [];
+    if (turn === null) return this.settleAllPendingInteractions("expired", now);
     this.state.activeTurn = null;
 
     const events = this.settleOpenItems(turn, "failed", now);
