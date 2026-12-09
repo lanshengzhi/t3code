@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
@@ -459,6 +460,7 @@ describe("PikeDaemonSupervisor", () => {
           Layer.mergeAll(
             NodeServices.layer,
             IdAllocator.layer,
+            McpProviderSessions.layer,
             TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
           ),
         ),
