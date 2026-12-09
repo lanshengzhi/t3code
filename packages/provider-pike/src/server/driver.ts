@@ -33,8 +33,9 @@ import {
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 
 import { PikeSettings } from "../settings.ts";
-import { PikeAdapterV2Driver, type PikeAdapterV2DriverEnv } from "./adapter.ts";
+import { makePikeAdapterV2, type PikeAdapterV2DriverEnv } from "./adapter.ts";
 import { buildPikeWorkspaceOverlay } from "./catalog.ts";
+import { makePikeDaemonSupervisor } from "./daemonSupervisor.ts";
 import { runPikeWorkspaceSnapshot } from "./probeClient.ts";
 import type { PikeProbeResultWire } from "./probeSchema.ts";
 import { buildInitialPikeProviderSnapshot, checkPikeProviderStatus } from "./status.ts";
@@ -127,6 +128,14 @@ export const PikeDriver: ProviderDriver<PikeSettings, PikeDriverEnv> = {
           : "",
     };
 
+    const daemonSupervisor = yield* makePikeDaemonSupervisor({
+      instanceId,
+      binaryPath: effectiveConfig.binaryPath,
+      externalSocketPath: effectiveConfig.daemonSocketPath,
+      stateDir: host.paths.stateDir,
+      environment: processEnv,
+    });
+
     const lastProbeRef = yield* Ref.make<PikeProbeResultWire | undefined>(undefined);
     const activeRefreshRequestsRef = yield* Ref.make(0);
     const trackedCwdsRef = yield* Ref.make<ReadonlySet<string>>(new Set());
@@ -188,13 +197,19 @@ export const PikeDriver: ProviderDriver<PikeSettings, PikeDriverEnv> = {
 
     const checkProvider = Effect.gen(function* () {
       const shouldRefresh = (yield* Ref.get(activeRefreshRequestsRef)) > 0;
+      const activeDaemonSocketPath = yield* daemonSupervisor.runningSocketPath;
       yield* fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(Effect.ignore);
       const outcome = yield* checkPikeProviderStatus(
         effectiveConfig,
         processEnv,
         probeCwd,
         host.compatibility,
-        shouldRefresh ? { refresh: true } : undefined,
+        {
+          ...(shouldRefresh ? { refresh: true } : {}),
+          ...(activeDaemonSocketPath !== undefined
+            ? { daemonSocketPathOverride: activeDaemonSocketPath }
+            : {}),
+        },
       ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
       if (outcome.probe !== undefined) {
         yield* Ref.set(lastProbeRef, outcome.probe);
@@ -245,24 +260,12 @@ export const PikeDriver: ProviderDriver<PikeSettings, PikeDriverEnv> = {
       );
     }
 
-    const orchestrationAdapter = yield* PikeAdapterV2Driver.create({
+    const orchestrationAdapter = yield* makePikeAdapterV2({
       instanceId,
-      displayName,
-      accentColor,
-      environment,
-      enabled,
-      config: effectiveConfig,
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: "Failed to build Pike orchestration adapter.",
-            cause,
-          }),
-      ),
-    );
+      settings: effectiveConfig,
+      environment: processEnv,
+      daemonSupervisor,
+    });
 
     const refreshModels = Effect.fn("PikeDriver.refreshModels")(function* () {
       if (!effectiveConfig.enabled) return;
@@ -285,6 +288,7 @@ export const PikeDriver: ProviderDriver<PikeSettings, PikeDriverEnv> = {
               return next;
             });
             yield* fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(Effect.ignore);
+            const activeDaemonSocketPath = yield* daemonSupervisor.runningSocketPath;
             const [machineSnapshot, workspace] = yield* Effect.all([
               snapshot.getSnapshot,
               runPikeWorkspaceSnapshot({
@@ -292,6 +296,9 @@ export const PikeDriver: ProviderDriver<PikeSettings, PikeDriverEnv> = {
                 environment: processEnv,
                 probeCwd,
                 cwd: workspaceCwd,
+                ...(activeDaemonSocketPath !== undefined
+                  ? { daemonSocketPathOverride: activeDaemonSocketPath }
+                  : {}),
               }).pipe(
                 Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
                 Effect.mapError(
