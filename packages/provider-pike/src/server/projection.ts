@@ -509,24 +509,37 @@ export class PikeTurnProjector {
     }
   }
 
-  openInteraction(input: {
+  private registerOpenedInteraction(input: {
     readonly requestId: RuntimeRequestId;
     readonly providerSessionId: ProviderSessionId;
     readonly fallbackThreadId: ThreadId;
     readonly hostRequestId?: string;
     readonly interactionId: string;
-    readonly kind: "tool_approval" | "mcp_elicitation";
-    readonly requestKind: ProviderRequestKind;
-    readonly title: string;
-    readonly prompt: string;
-    readonly reason?: string;
-    readonly appName?: string;
-    readonly pushHooks?: ProviderApprovalPushHooks;
-    readonly options: ReadonlyArray<ProviderApprovalOption>;
-    readonly supportsFeedback: boolean;
-    readonly toolApprovalPayload?: PikeToolApprovalPayloadWire;
-    readonly mcpElicitationPayload?: PikeMcpElicitationPayloadWire;
-    readonly ownT3ApprovalMessage?: string;
+    readonly kind: PendingPikeInteraction["kind"];
+    readonly nodeKind: "approval_request" | "user_input_request";
+    readonly requestKind: OrchestrationV2RuntimeRequest["kind"];
+    readonly supportsFeedback?: boolean;
+    readonly deriveIds: (nativeId: string) => {
+      readonly nodeId: NodeId;
+      readonly itemId: TurnItemId;
+    };
+    readonly buildTurnItem: (ctx: {
+      readonly itemId: TurnItemId;
+      readonly threadId: ThreadId;
+      readonly runId: RunId | null;
+      readonly nodeId: NodeId;
+      readonly providerThreadId: OrchestrationV2ProviderThread["id"] | null;
+      readonly providerTurnId: OrchestrationV2ProviderTurn["id"] | null;
+      readonly nativeItemRef: OrchestrationV2ProviderRef;
+      readonly ordinal: number;
+    }) => PendingPikeInteraction["turnItem"];
+    readonly payloadFields?: Pick<
+      PendingPikeInteraction,
+      | "toolApprovalPayload"
+      | "mcpElicitationPayload"
+      | "structuredQuestionPayload"
+      | "ownT3ApprovalMessage"
+    >;
     readonly now: DateTime.Utc;
   }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
     const existingRequestId = this.state.requestIdByInteractionId.get(input.interactionId);
@@ -553,26 +566,26 @@ export class PikeTurnProjector {
     const providerThreadId = turn?.providerThread.id ?? this.state.providerThread?.id ?? null;
     const providerTurnId = turn?.providerTurn.id ?? null;
     const runId = turn?.runId ?? null;
-    const nodeId = this.idAllocator.derive.approvalNode({ requestId: input.requestId });
-    const itemId = this.idAllocator.derive.approvalTurnItem({ requestId: input.requestId });
     const nativeId = input.interactionId || input.hostRequestId || String(input.requestId);
+    const { nodeId, itemId } = input.deriveIds(nativeId);
     const ordinal = turn !== null ? turn.nextOrdinal : 0;
     if (turn !== null) {
       turn.nextOrdinal += 1;
     }
 
+    const nativeRef = this.strongRef(nativeId);
     const node: OrchestrationV2ExecutionNode = {
       id: nodeId,
       threadId,
       runId,
       parentNodeId: turn?.rootNodeId ?? null,
       rootNodeId: turn?.rootNodeId ?? nodeId,
-      kind: "approval_request",
+      kind: input.nodeKind,
       status: "waiting",
       countsForRun: false,
       providerThreadId,
       providerTurnId,
-      nativeItemRef: this.strongRef(nativeId),
+      nativeItemRef: nativeRef,
       runtimeRequestId: input.requestId,
       checkpointScopeId: null,
       startedAt: input.now,
@@ -583,7 +596,7 @@ export class PikeTurnProjector {
       id: input.requestId,
       nodeId,
       providerTurnId,
-      nativeRequestRef: this.strongRef(nativeId),
+      nativeRequestRef: nativeRef,
       kind: input.requestKind,
       status: "pending",
       responseCapability: {
@@ -595,30 +608,16 @@ export class PikeTurnProjector {
       resolvedAt: null,
     };
 
-    const turnItem: Extract<OrchestrationV2TurnItem, { type: "approval_request" }> = {
-      id: itemId,
+    const turnItem = input.buildTurnItem({
+      itemId,
       threadId,
       runId,
       nodeId,
       providerThreadId,
       providerTurnId,
-      nativeItemRef: this.strongRef(nativeId),
-      parentItemId: null,
+      nativeItemRef: nativeRef,
       ordinal,
-      status: "waiting",
-      title: input.title,
-      startedAt: input.now,
-      completedAt: null,
-      updatedAt: input.now,
-      type: "approval_request",
-      requestId: input.requestId,
-      requestKind: input.requestKind,
-      prompt: input.prompt,
-      ...(input.reason !== undefined ? { reason: input.reason } : {}),
-      ...(input.appName !== undefined ? { appName: input.appName } : {}),
-      ...(input.pushHooks !== undefined ? { pushHooks: input.pushHooks } : {}),
-      options: [...input.options],
-    };
+    });
 
     const pending: PendingPikeInteraction = {
       requestId: input.requestId,
@@ -629,15 +628,7 @@ export class PikeTurnProjector {
       node,
       turnItem,
       runtimeRequest,
-      ...(input.toolApprovalPayload !== undefined
-        ? { toolApprovalPayload: input.toolApprovalPayload }
-        : {}),
-      ...(input.mcpElicitationPayload !== undefined
-        ? { mcpElicitationPayload: input.mcpElicitationPayload }
-        : {}),
-      ...(input.ownT3ApprovalMessage !== undefined
-        ? { ownT3ApprovalMessage: input.ownT3ApprovalMessage }
-        : {}),
+      ...input.payloadFields,
     };
 
     const key = String(input.requestId);
@@ -659,6 +650,79 @@ export class PikeTurnProjector {
     ];
   }
 
+  openInteraction(input: {
+    readonly requestId: RuntimeRequestId;
+    readonly providerSessionId: ProviderSessionId;
+    readonly fallbackThreadId: ThreadId;
+    readonly hostRequestId?: string;
+    readonly interactionId: string;
+    readonly kind: "tool_approval" | "mcp_elicitation";
+    readonly requestKind: ProviderRequestKind;
+    readonly title: string;
+    readonly prompt: string;
+    readonly reason?: string;
+    readonly appName?: string;
+    readonly pushHooks?: ProviderApprovalPushHooks;
+    readonly options: ReadonlyArray<ProviderApprovalOption>;
+    readonly supportsFeedback: boolean;
+    readonly toolApprovalPayload?: PikeToolApprovalPayloadWire;
+    readonly mcpElicitationPayload?: PikeMcpElicitationPayloadWire;
+    readonly ownT3ApprovalMessage?: string;
+    readonly now: DateTime.Utc;
+  }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    return this.registerOpenedInteraction({
+      requestId: input.requestId,
+      providerSessionId: input.providerSessionId,
+      fallbackThreadId: input.fallbackThreadId,
+      ...(input.hostRequestId !== undefined ? { hostRequestId: input.hostRequestId } : {}),
+      interactionId: input.interactionId,
+      kind: input.kind,
+      nodeKind: "approval_request",
+      requestKind: input.requestKind,
+      supportsFeedback: input.supportsFeedback,
+      deriveIds: () => ({
+        nodeId: this.idAllocator.derive.approvalNode({ requestId: input.requestId }),
+        itemId: this.idAllocator.derive.approvalTurnItem({ requestId: input.requestId }),
+      }),
+      buildTurnItem: (ctx) => ({
+        id: ctx.itemId,
+        threadId: ctx.threadId,
+        runId: ctx.runId,
+        nodeId: ctx.nodeId,
+        providerThreadId: ctx.providerThreadId,
+        providerTurnId: ctx.providerTurnId,
+        nativeItemRef: ctx.nativeItemRef,
+        parentItemId: null,
+        ordinal: ctx.ordinal,
+        status: "waiting",
+        title: input.title,
+        startedAt: input.now,
+        completedAt: null,
+        updatedAt: input.now,
+        type: "approval_request",
+        requestId: input.requestId,
+        requestKind: input.requestKind,
+        prompt: input.prompt,
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+        ...(input.appName !== undefined ? { appName: input.appName } : {}),
+        ...(input.pushHooks !== undefined ? { pushHooks: input.pushHooks } : {}),
+        options: [...input.options],
+      }),
+      payloadFields: {
+        ...(input.toolApprovalPayload !== undefined
+          ? { toolApprovalPayload: input.toolApprovalPayload }
+          : {}),
+        ...(input.mcpElicitationPayload !== undefined
+          ? { mcpElicitationPayload: input.mcpElicitationPayload }
+          : {}),
+        ...(input.ownT3ApprovalMessage !== undefined
+          ? { ownT3ApprovalMessage: input.ownT3ApprovalMessage }
+          : {}),
+      },
+      now: input.now,
+    });
+  }
+
   openStructuredQuestionInteraction(input: {
     readonly requestId: RuntimeRequestId;
     readonly providerSessionId: ProviderSessionId;
@@ -670,126 +734,49 @@ export class PikeTurnProjector {
     readonly structuredQuestionPayload: PikeStructuredQuestionPayloadWire;
     readonly now: DateTime.Utc;
   }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
-    const existingRequestId = this.state.requestIdByInteractionId.get(input.interactionId);
-    if (existingRequestId !== undefined) {
-      const existing = this.state.pendingInteractionsByRequestId.get(existingRequestId);
-      if (
-        existing !== undefined &&
-        input.hostRequestId !== undefined &&
-        existing.hostRequestId === undefined
-      ) {
-        const updated: PendingPikeInteraction = {
-          ...existing,
-          hostRequestId: input.hostRequestId,
-        };
-        this.state.pendingInteractionsByRequestId.set(existingRequestId, updated);
-        this.state.requestIdByHostRequestId.set(input.hostRequestId, existingRequestId);
-      }
-      return [];
-    }
-
-    const turn = this.state.activeTurn;
-    const threadId =
-      turn?.threadId ?? this.state.providerThread?.appThreadId ?? input.fallbackThreadId;
-    const providerThreadId = turn?.providerThread.id ?? this.state.providerThread?.id ?? null;
-    const providerTurnId = turn?.providerTurn.id ?? null;
-    const runId = turn?.runId ?? null;
-    const nativeId = input.interactionId || input.hostRequestId || String(input.requestId);
-    const nodeId = this.idAllocator.derive.nodeFromProviderItem({
-      driver: this.driver,
-      nativeItemId: nativeId,
-    });
-    const itemId = this.idAllocator.derive.turnItemFromProviderItem({
-      driver: this.driver,
-      nativeItemId: nativeId,
-    });
-    const ordinal = turn !== null ? turn.nextOrdinal : 0;
-    if (turn !== null) {
-      turn.nextOrdinal += 1;
-    }
-
-    const node: OrchestrationV2ExecutionNode = {
-      id: nodeId,
-      threadId,
-      runId,
-      parentNodeId: turn?.rootNodeId ?? null,
-      rootNodeId: turn?.rootNodeId ?? nodeId,
-      kind: "user_input_request",
-      status: "waiting",
-      countsForRun: false,
-      providerThreadId,
-      providerTurnId,
-      nativeItemRef: this.strongRef(nativeId),
-      runtimeRequestId: input.requestId,
-      checkpointScopeId: null,
-      startedAt: input.now,
-      completedAt: null,
-    };
-
-    const runtimeRequest: OrchestrationV2RuntimeRequest = {
-      id: input.requestId,
-      nodeId,
-      providerTurnId,
-      nativeRequestRef: this.strongRef(nativeId),
-      kind: "user_input",
-      status: "pending",
-      responseCapability: {
-        type: "live",
-        providerSessionId: input.providerSessionId,
-      },
-      createdAt: input.now,
-      resolvedAt: null,
-    };
-
-    const turnItem: Extract<OrchestrationV2TurnItem, { type: "user_input_request" }> = {
-      id: itemId,
-      threadId,
-      runId,
-      nodeId,
-      providerThreadId,
-      providerTurnId,
-      nativeItemRef: this.strongRef(nativeId),
-      parentItemId: null,
-      ordinal,
-      status: "waiting",
-      title: input.title,
-      startedAt: input.now,
-      completedAt: null,
-      updatedAt: input.now,
-      type: "user_input_request",
+    return this.registerOpenedInteraction({
       requestId: input.requestId,
-      questions: [...input.questions],
-    };
-
-    const pending: PendingPikeInteraction = {
-      requestId: input.requestId,
+      providerSessionId: input.providerSessionId,
+      fallbackThreadId: input.fallbackThreadId,
       ...(input.hostRequestId !== undefined ? { hostRequestId: input.hostRequestId } : {}),
       interactionId: input.interactionId,
       kind: "structured_question",
-      threadId,
-      node,
-      turnItem,
-      runtimeRequest,
-      structuredQuestionPayload: input.structuredQuestionPayload,
-    };
-
-    const key = String(input.requestId);
-    this.state.pendingInteractionsByRequestId.set(key, pending);
-    this.state.requestIdByInteractionId.set(input.interactionId, key);
-    if (input.hostRequestId !== undefined) {
-      this.state.requestIdByHostRequestId.set(input.hostRequestId, key);
-    }
-
-    return [
-      { type: "node.updated", driver: this.driver, node },
-      {
-        type: "runtime_request.updated",
-        driver: this.driver,
-        threadId,
-        runtimeRequest,
+      nodeKind: "user_input_request",
+      requestKind: "user_input",
+      deriveIds: (nativeId) => ({
+        nodeId: this.idAllocator.derive.nodeFromProviderItem({
+          driver: this.driver,
+          nativeItemId: nativeId,
+        }),
+        itemId: this.idAllocator.derive.turnItemFromProviderItem({
+          driver: this.driver,
+          nativeItemId: nativeId,
+        }),
+      }),
+      buildTurnItem: (ctx) => ({
+        id: ctx.itemId,
+        threadId: ctx.threadId,
+        runId: ctx.runId,
+        nodeId: ctx.nodeId,
+        providerThreadId: ctx.providerThreadId,
+        providerTurnId: ctx.providerTurnId,
+        nativeItemRef: ctx.nativeItemRef,
+        parentItemId: null,
+        ordinal: ctx.ordinal,
+        status: "waiting",
+        title: input.title,
+        startedAt: input.now,
+        completedAt: null,
+        updatedAt: input.now,
+        type: "user_input_request",
+        requestId: input.requestId,
+        questions: [...input.questions],
+      }),
+      payloadFields: {
+        structuredQuestionPayload: input.structuredQuestionPayload,
       },
-      { type: "turn_item.updated", driver: this.driver, turnItem },
-    ];
+      now: input.now,
+    });
   }
 
   resolveInteractionLocally(
@@ -1049,6 +1036,52 @@ export class PikeTurnProjector {
     if (this.state.activeTurn?.runId === runId) {
       this.state.activeTurn = null;
     }
+  }
+
+  completeImmediateTurn(now: DateTime.Utc): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+    const turn = this.state.activeTurn;
+    if (turn === null) return [];
+    this.state.activeTurn = null;
+
+    const finalTurn: OrchestrationV2ProviderTurn = {
+      ...turn.providerTurn,
+      status: "completed",
+      completedAt: now,
+    };
+    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [
+      {
+        type: "provider_turn.updated",
+        driver: this.driver,
+        threadId: turn.threadId,
+        providerTurn: finalTurn,
+      },
+    ];
+    if (this.state.providerThread !== null) {
+      const updatedThread: OrchestrationV2ProviderThread = {
+        ...this.state.providerThread,
+        status: "idle",
+        updatedAt: now,
+      };
+      this.state.providerThread = updatedThread;
+      events.push({
+        type: "provider_thread.updated",
+        driver: this.driver,
+        providerThread: updatedThread,
+        retainedNativeTurnIds: [...this.state.retainedTurnIds],
+      });
+    }
+    events.push({
+      type: "turn.terminal",
+      driver: this.driver,
+      providerThreadId: turn.providerThread.id,
+      providerTurnId: finalTurn.id,
+      runOrdinal: PositiveInt.make(Math.max(1, turn.runOrdinal)),
+      status: "completed",
+      failure: null,
+      threadDisposition: "reusable",
+    });
+    this.hooks.onTurnSettled?.();
+    return events;
   }
 
   registerPendingSteer(input: {

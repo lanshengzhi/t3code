@@ -724,13 +724,13 @@ export const PikeInjectHistoryDataWire = Schema.Struct({
 export type PikeInjectHistoryDataWire = typeof PikeInjectHistoryDataWire.Type;
 
 export const PikeCompactSessionDataWire = Schema.Struct({
-  status: Schema.Literals(["completed", "noop", "failed"]),
-  trigger: CompactionTriggerWire,
-  before_tokens: Schema.Number,
-  after_tokens: Schema.Number,
-  summary: Schema.String,
-  compacted_record_count: Schema.Number,
-  kept_record_count: Schema.Number,
+  status: Schema.optional(Schema.Literals(["completed", "noop", "failed"])),
+  trigger: Schema.optional(CompactionTriggerWire),
+  before_tokens: Schema.optional(Schema.Number),
+  after_tokens: Schema.optional(Schema.Number),
+  summary: Schema.optional(Schema.String),
+  compacted_record_count: Schema.optional(Schema.Number),
+  kept_record_count: Schema.optional(Schema.Number),
   first_kept_record_id: Schema.optional(Schema.String),
   tokens_before: Schema.optional(Schema.Number),
   estimated_tokens_after: Schema.optional(Schema.Number),
@@ -750,6 +750,7 @@ export interface PikeMcpServerPolicyRuleWire {
   readonly read_only?: string;
   readonly mutating?: string;
   readonly allow_in_plan_mode?: boolean;
+  readonly tool_rules?: Readonly<Record<string, PikeToolPolicyRuleWire>>;
 }
 
 export type PikeToolPolicyRuleWire =
@@ -851,3 +852,38 @@ export const decodePikeGetSnapshotData = Schema.decodeUnknownSync(PikeGetSnapsho
 export const decodePikeStructuredQuestionResolution = Schema.decodeUnknownOption(
   PikeStructuredQuestionResolutionWire,
 );
+
+export interface PikeForkSessionParamsInput {
+  readonly sourceLocator?: string;
+  readonly sourceKey?: string;
+  readonly upToTurnId?: string;
+  readonly upToEntryId?: string;
+  readonly targetCwd?: string;
+}
+
+export interface PikeForkSessionResult {
+  readonly sessionId: string;
+  readonly sessionLocator: string;
+  readonly activeCursor: string | null;
+}
+
+export function encodeForkSessionParams(
+  input?: PikeForkSessionParamsInput,
+): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  if (input?.sourceLocator !== undefined) params.source_locator = input.sourceLocator;
+  if (input?.sourceKey !== undefined) params.source_key = input.sourceKey;
+  if (input?.upToTurnId !== undefined) params.up_to_turn_id = input.upToTurnId;
+  if (input?.upToEntryId !== undefined) params.up_to_entry_id = input.upToEntryId;
+  if (input?.targetCwd !== undefined) params.target_cwd = input.targetCwd;
+  return params;
+}
+
+export function decodeForkSessionResult(raw: unknown): PikeForkSessionResult {
+  const data = decodePikeForkSessionData(raw);
+  return {
+    sessionId: data.session_id,
+    sessionLocator: data.session_locator,
+    activeCursor: data.active_cursor,
+  };
+}

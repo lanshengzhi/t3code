@@ -4607,4 +4607,681 @@ describe("PikeAdapterV2", () => {
         assert.strictEqual(hydrated.runtimeRequests[0]!.nativeRequestRef?.nativeId, "int_open_q");
       }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
+
+  function startMockUnixServer(
+    socketPath: string,
+    onFrame: (socket: NodeNet.Socket, frame: Record<string, unknown>) => void,
+  ) {
+    return Effect.acquireRelease(
+      Effect.callback<NodeNet.Server>((resume) => {
+        const srv = NodeNet.createServer((socket) => {
+          let buf = "";
+          socket.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            const parts = buf.split("\n");
+            buf = parts.pop() ?? "";
+            for (const line of parts) {
+              if (!line.trim()) continue;
+              const frame = JSON.parse(line) as Record<string, unknown>;
+              onFrame(socket, frame);
+            }
+          });
+        });
+        srv.listen(socketPath, () => resume(Effect.succeed(srv)));
+      }),
+      (srv) =>
+        Effect.callback<void>((resume) => {
+          srv.close(() => resume(Effect.void));
+        }),
+    );
+  }
+
+  it.live(
+    "settles bare /plan, /plan on, and /plan off via startTurn cleanly without hanging and keeps thread ready for the next turn",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-slash-plan-" });
+        const socketPath = NodePath.join(tempDir, "pike-plan.sock");
+        let revision = 1;
+        let planMode = false;
+
+        yield* startMockUnixServer(socketPath, (socket, frame) => {
+          const cmd = String(frame.command ?? "");
+          const id = String(frame.id ?? "");
+          if (cmd === "daemon_attach") {
+            socket.write(
+              JSON.stringify({
+                id,
+                type: "response",
+                command: "daemon_attach",
+                success: true,
+                data: {
+                  key: "plan-slash-key",
+                  session_id: "sid_plan_slash",
+                  session_locator: `${tempDir}/plan_slash.jsonl`,
+                  cwd: tempDir,
+                  model: "mock/model-a",
+                  reused: false,
+                  pike_version: "0.2.0",
+                  protocol_version: 1,
+                  capabilities: [
+                    "host_protocol_v1",
+                    "scoped_history_projection",
+                    "native_turn_id",
+                    "plan_mode",
+                  ],
+                  history_projection: "metadata_only",
+                },
+              }) + "\n",
+            );
+            socket.write(
+              JSON.stringify({
+                type: "event",
+                event: "snapshot",
+                revision: 1,
+                history_projection: "metadata_only",
+                snapshot: {
+                  revision: 1,
+                  session_id: "sid_plan_slash",
+                  session_timestamp: "2026-12-10T00:00:00Z",
+                  session_locator: `${tempDir}/plan_slash.jsonl`,
+                  session_dir: tempDir,
+                  cwd: tempDir,
+                  session_name: "",
+                  provider: "mock",
+                  model: "mock/model-a",
+                  thinking_level: "off",
+                  cache_retention: "short",
+                  prompt_cache_scope: "prefix",
+                  steering_mode: "one_at_a_time",
+                  follow_up_mode: "one_at_a_time",
+                  auto_compaction_enabled: true,
+                  auto_retry_enabled: true,
+                  plan_mode: false,
+                  persisted: false,
+                  status: "idle",
+                  active_cursor: "",
+                  record_count: 0,
+                  retained_turn_ids: [],
+                  unsupported_record_count: 0,
+                  has_deferred_prefix: false,
+                  has_committed_genesis: false,
+                  lineage: [],
+                  records: [],
+                  labels: [],
+                  prompt: "",
+                  active_turn_id: "",
+                  last_turn_id: "",
+                  last_prompt_dropped: false,
+                  streaming_text: "",
+                  streaming_reasoning: "",
+                  streaming_tool_calls: [],
+                  active_tools: [],
+                  active_background_jobs: [],
+                  execution_policy: { preset: "full_access" },
+                  pending_interactions: [],
+                  recovery: { phase: "idle" },
+                  queued_prompts: [],
+                  prompt_runs: 0,
+                  interrupt_requested: false,
+                  last_outcome: "completed",
+                  resources: {
+                    config_dir: `${tempDir}/config`,
+                    project_trusted: true,
+                    project_trust_state: "trusted",
+                    has_trust_requiring_resources: false,
+                    detected_local_resources: [],
+                    enable_skill_commands: true,
+                    reload_generation: 0,
+                    skills: [],
+                    prompt_templates: [],
+                    diagnostics: [],
+                  },
+                  mcp_servers: [],
+                  turn_settled: true,
+                  quiescent: true,
+                },
+              }) + "\n",
+            );
+          } else if (cmd === "set_execution_policy" || cmd === "set_plan_mode") {
+            socket.write(
+              JSON.stringify({
+                id,
+                type: "response",
+                command: cmd,
+                success: true,
+                data: cmd === "set_plan_mode" ? { plan_mode: planMode, changed: false } : {},
+              }) + "\n",
+            );
+          } else if (cmd === "submit_prompt") {
+            const prompt = String(
+              (frame.params as Record<string, unknown> | undefined)?.prompt ?? "",
+            ).trim();
+            if (prompt === "/plan" || prompt === "/plan on" || prompt === "/plan off") {
+              planMode = prompt === "/plan on" ? true : prompt === "/plan off" ? false : !planMode;
+              revision += 1;
+              socket.write(
+                JSON.stringify({
+                  type: "event",
+                  event: "patch",
+                  revision,
+                  patch: { kind: "plan_mode_changed", plan_mode: planMode },
+                }) + "\n",
+              );
+              // Pike handles /plan locally without starting a Prompt Run (no turn_id, no run_finished).
+              socket.write(
+                JSON.stringify({
+                  id,
+                  type: "response",
+                  command: "submit_prompt",
+                  success: true,
+                  data: { queued: false },
+                }) + "\n",
+              );
+              return;
+            }
+            socket.write(
+              JSON.stringify({
+                id,
+                type: "response",
+                command: "submit_prompt",
+                success: true,
+                data: { queued: false, turn_id: "turn_after_plan" },
+              }) + "\n",
+            );
+            for (const patch of [
+              { kind: "prompt_admitted", prompt, synthetic: false, turn_id: "turn_after_plan" },
+              { kind: "assistant_text_delta", text: "Ready after plan toggle." },
+              {
+                kind: "run_finished",
+                outcome: "completed",
+                finish_reason: "stop",
+                turn_id: "turn_after_plan",
+                prompt_dropped: false,
+              },
+            ]) {
+              revision += 1;
+              socket.write(
+                JSON.stringify({ type: "event", event: "patch", revision, patch }) + "\n",
+              );
+            }
+          }
+        });
+
+        const adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: process.env,
+        });
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "mock/model-a",
+        };
+        const appThread = makeAppThread(tempDir, selection);
+        const session = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: ProviderSessionId.make("provider-session-pike-slash-plan"),
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+        const eventsQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventsQueue, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+        const providerThread = yield* session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+
+        for (const [idx, slashCmd] of (["/plan", "/plan on", "/plan off"] as const).entries()) {
+          const runOrdinal = idx + 1;
+          yield* session.startTurn(
+            makeTurnInput({
+              appThread,
+              providerThread,
+              runOrdinal,
+              prompt: slashCmd,
+              modelSelection: selection,
+              cwd: tempDir,
+            }),
+          );
+          const turnEvents = yield* collectUntilTerminal(eventsQueue);
+          const terminal = turnEvents.find((e) => e.type === "turn.terminal");
+          assert.isDefined(terminal);
+          assert.strictEqual(
+            terminal?.type === "turn.terminal" ? terminal.status : undefined,
+            "completed",
+          );
+          assert.strictEqual(
+            terminal?.type === "turn.terminal" ? terminal.failure : undefined,
+            null,
+          );
+        }
+
+        // Subsequent normal turn runs cleanly on the same thread.
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 4,
+            prompt: "Follow-up prompt after /plan toggles",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        const followUpEvents = yield* collectUntilTerminal(eventsQueue);
+        const followUpTerminal = followUpEvents.find((e) => e.type === "turn.terminal");
+        assert.isDefined(followUpTerminal);
+        assert.strictEqual(
+          followUpTerminal?.type === "turn.terminal" ? followUpTerminal.status : undefined,
+          "completed",
+        );
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "settles failed manual compactThread once without double-settling, fails once on pre-compaction RPC error, and handles M1 legacy compact_session payloads",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-compact-edge-" });
+        const m2Socket = NodePath.join(tempDir, "pike-m2-compact.sock");
+        const m1Socket = NodePath.join(tempDir, "pike-m1-compact.sock");
+
+        let m2Revision = 1;
+        let m2CompactCalls = 0;
+
+        yield* startMockUnixServer(m2Socket, (socket, frame) => {
+          const cmd = String(frame.command ?? "");
+          const id = String(frame.id ?? "");
+          if (cmd === "daemon_attach") {
+            socket.write(
+              JSON.stringify({
+                id,
+                type: "response",
+                command: "daemon_attach",
+                success: true,
+                data: {
+                  key: "compact-edge-m2",
+                  session_id: "sid_compact_m2",
+                  session_locator: `${tempDir}/compact_m2.jsonl`,
+                  cwd: tempDir,
+                  model: "mock/model-a",
+                  reused: false,
+                  pike_version: "0.2.0",
+                  protocol_version: 1,
+                  capabilities: ["host_protocol_v1", "scoped_history_projection", "native_turn_id"],
+                  history_projection: "metadata_only",
+                },
+              }) + "\n",
+            );
+            socket.write(
+              JSON.stringify({
+                type: "event",
+                event: "snapshot",
+                revision: 1,
+                history_projection: "metadata_only",
+                snapshot: {
+                  revision: 1,
+                  session_id: "sid_compact_m2",
+                  session_timestamp: "2026-12-10T00:00:00Z",
+                  session_locator: `${tempDir}/compact_m2.jsonl`,
+                  session_dir: tempDir,
+                  cwd: tempDir,
+                  session_name: "",
+                  provider: "mock",
+                  model: "mock/model-a",
+                  thinking_level: "off",
+                  cache_retention: "short",
+                  prompt_cache_scope: "prefix",
+                  steering_mode: "one_at_a_time",
+                  follow_up_mode: "one_at_a_time",
+                  auto_compaction_enabled: true,
+                  auto_retry_enabled: true,
+                  persisted: false,
+                  status: "idle",
+                  active_cursor: "",
+                  record_count: 0,
+                  retained_turn_ids: [],
+                  unsupported_record_count: 0,
+                  has_deferred_prefix: false,
+                  has_committed_genesis: false,
+                  lineage: [],
+                  records: [],
+                  labels: [],
+                  prompt: "",
+                  active_turn_id: "",
+                  last_turn_id: "",
+                  last_prompt_dropped: false,
+                  streaming_text: "",
+                  streaming_reasoning: "",
+                  streaming_tool_calls: [],
+                  active_tools: [],
+                  active_background_jobs: [],
+                  execution_policy: { preset: "full_access" },
+                  pending_interactions: [],
+                  recovery: { phase: "idle" },
+                  queued_prompts: [],
+                  prompt_runs: 0,
+                  interrupt_requested: false,
+                  last_outcome: "completed",
+                  resources: {
+                    config_dir: `${tempDir}/config`,
+                    project_trusted: true,
+                    project_trust_state: "trusted",
+                    has_trust_requiring_resources: false,
+                    detected_local_resources: [],
+                    enable_skill_commands: true,
+                    reload_generation: 0,
+                    skills: [],
+                    prompt_templates: [],
+                    diagnostics: [],
+                  },
+                  mcp_servers: [],
+                  turn_settled: true,
+                  quiescent: true,
+                },
+              }) + "\n",
+            );
+          } else if (cmd === "set_execution_policy") {
+            socket.write(
+              JSON.stringify({ id, type: "response", command: cmd, success: true, data: {} }) +
+                "\n",
+            );
+          } else if (cmd === "compact_session") {
+            m2CompactCalls += 1;
+            if (m2CompactCalls === 1) {
+              // Call 1: Pike emits compaction_started + compaction_completed(failed) AND returns RPC error.
+              for (const patch of [
+                { kind: "compaction_started", trigger: "manual", reason: "manual" },
+                {
+                  kind: "compaction_completed",
+                  status: "failed",
+                  trigger: "manual",
+                  before_tokens: 50000,
+                  after_tokens: 50000,
+                  summary: "",
+                  compacted_record_count: 0,
+                  kept_record_count: 10,
+                  error: "Summarizer backend timed out",
+                },
+              ]) {
+                m2Revision += 1;
+                socket.write(
+                  JSON.stringify({ type: "event", event: "patch", revision: m2Revision, patch }) +
+                    "\n",
+                );
+              }
+              socket.write(
+                JSON.stringify({
+                  id,
+                  type: "response",
+                  command: "compact_session",
+                  success: false,
+                  error: "Summarizer backend timed out",
+                  error_code: "compaction_failed",
+                }) + "\n",
+              );
+            } else {
+              // Call 2: RPC fails before compaction starts (no compaction_completed emitted).
+              socket.write(
+                JSON.stringify({
+                  id,
+                  type: "response",
+                  command: "compact_session",
+                  success: false,
+                  error: "Session is busy",
+                  error_code: "busy",
+                }) + "\n",
+              );
+            }
+          }
+        });
+
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "mock/model-a",
+        };
+        const appThread = makeAppThread(tempDir, selection);
+
+        const m2Adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: m2Socket }),
+          environment: process.env,
+        });
+        const m2Session = yield* m2Adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: ProviderSessionId.make("provider-session-pike-compact-m2"),
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+        const m2Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* m2Session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(m2Events, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+        const m2Thread = yield* m2Session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+
+        // 1) Failed manual compaction that emitted compaction_completed(failed): must NOT throw TurnStartError!
+        const failedCompactExit = yield* Effect.exit(
+          m2Session.compactThread!(
+            makeTurnInput({
+              appThread,
+              providerThread: m2Thread,
+              runOrdinal: 1,
+              prompt: "/compact",
+              modelSelection: selection,
+              cwd: tempDir,
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isSuccess(failedCompactExit));
+        const failedEvents = yield* collectUntilTerminal(m2Events);
+        const failedTerminals = failedEvents.filter((e) => e.type === "turn.terminal");
+        assert.strictEqual(failedTerminals.length, 1);
+        assert.strictEqual(
+          failedTerminals[0]?.type === "turn.terminal" ? failedTerminals[0].status : undefined,
+          "failed",
+        );
+
+        // 2) Pre-compaction RPC error (no compaction_completed): must throw ProviderAdapterTurnStartError once.
+        const preStartFailExit = yield* Effect.exit(
+          m2Session.compactThread!(
+            makeTurnInput({
+              appThread,
+              providerThread: m2Thread,
+              runOrdinal: 2,
+              prompt: "/compact",
+              modelSelection: selection,
+              cwd: tempDir,
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(preStartFailExit));
+
+        // 3) Legacy M1 binary returning old compact_session payload without status/trigger/before_tokens/after_tokens
+        //    and without emitting compaction_completed.
+        yield* startMockUnixServer(m1Socket, (socket, frame) => {
+          const cmd = String(frame.command ?? "");
+          const id = String(frame.id ?? "");
+          if (cmd === "daemon_attach") {
+            socket.write(
+              JSON.stringify({
+                id,
+                type: "response",
+                command: "daemon_attach",
+                success: true,
+                data: {
+                  key: "compact-edge-m1",
+                  session_id: "sid_compact_m1",
+                  session_locator: `${tempDir}/compact_m1.jsonl`,
+                  cwd: tempDir,
+                  model: "mock/model-a",
+                  reused: false,
+                  pike_version: "0.1.0",
+                  protocol_version: 1,
+                  capabilities: ["host_protocol_v1", "scoped_history_projection", "native_turn_id"],
+                  history_projection: "metadata_only",
+                },
+              }) + "\n",
+            );
+            socket.write(
+              JSON.stringify({
+                type: "event",
+                event: "snapshot",
+                revision: 1,
+                history_projection: "metadata_only",
+                snapshot: {
+                  revision: 1,
+                  session_id: "sid_compact_m1",
+                  session_timestamp: "2026-12-10T00:00:00Z",
+                  session_locator: `${tempDir}/compact_m1.jsonl`,
+                  session_dir: tempDir,
+                  cwd: tempDir,
+                  session_name: "",
+                  provider: "mock",
+                  model: "mock/model-a",
+                  thinking_level: "off",
+                  cache_retention: "short",
+                  prompt_cache_scope: "prefix",
+                  steering_mode: "one_at_a_time",
+                  follow_up_mode: "one_at_a_time",
+                  auto_compaction_enabled: true,
+                  auto_retry_enabled: true,
+                  persisted: false,
+                  status: "idle",
+                  active_cursor: "",
+                  record_count: 0,
+                  retained_turn_ids: [],
+                  unsupported_record_count: 0,
+                  has_deferred_prefix: false,
+                  has_committed_genesis: false,
+                  lineage: [],
+                  records: [],
+                  labels: [],
+                  prompt: "",
+                  active_turn_id: "",
+                  last_turn_id: "",
+                  last_prompt_dropped: false,
+                  streaming_text: "",
+                  streaming_reasoning: "",
+                  streaming_tool_calls: [],
+                  active_tools: [],
+                  active_background_jobs: [],
+                  execution_policy: { preset: "full_access" },
+                  pending_interactions: [],
+                  recovery: { phase: "idle" },
+                  queued_prompts: [],
+                  prompt_runs: 0,
+                  interrupt_requested: false,
+                  last_outcome: "completed",
+                  resources: {
+                    config_dir: `${tempDir}/config`,
+                    project_trusted: true,
+                    project_trust_state: "trusted",
+                    has_trust_requiring_resources: false,
+                    detected_local_resources: [],
+                    enable_skill_commands: true,
+                    reload_generation: 0,
+                    skills: [],
+                    prompt_templates: [],
+                    diagnostics: [],
+                  },
+                  mcp_servers: [],
+                  turn_settled: true,
+                  quiescent: true,
+                },
+              }) + "\n",
+            );
+          } else if (cmd === "set_execution_policy") {
+            socket.write(
+              JSON.stringify({ id, type: "response", command: cmd, success: true, data: {} }) +
+                "\n",
+            );
+          } else if (cmd === "compact_session") {
+            socket.write(
+              JSON.stringify({
+                id,
+                type: "response",
+                command: "compact_session",
+                success: true,
+                data: {
+                  summary: "Legacy M1 summary",
+                  compacted_record_count: 4,
+                  kept_record_count: 2,
+                  first_kept_record_id: "rec_5",
+                  tokens_before: 42000,
+                  estimated_tokens_after: 8000,
+                },
+              }) + "\n",
+            );
+          }
+        });
+
+        const m1Adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: m1Socket }),
+          environment: process.env,
+        });
+        const m1Session = yield* m1Adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: ProviderSessionId.make("provider-session-pike-compact-m1"),
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+        const m1Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* m1Session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(m1Events, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+        const m1Thread = yield* m1Session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+
+        yield* m1Session.compactThread!(
+          makeTurnInput({
+            appThread,
+            providerThread: m1Thread,
+            runOrdinal: 1,
+            prompt: "/compact keep API details",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        const m1TurnEvents = yield* collectUntilTerminal(m1Events);
+        const m1CompactionItem = m1TurnEvents.find(
+          (e) =>
+            e.type === "turn_item.updated" &&
+            e.turnItem.type === "compaction" &&
+            e.turnItem.status === "completed",
+        );
+        assert.isDefined(m1CompactionItem);
+        if (
+          m1CompactionItem?.type === "turn_item.updated" &&
+          m1CompactionItem.turnItem.type === "compaction"
+        ) {
+          assert.strictEqual(m1CompactionItem.turnItem.summary, "Legacy M1 summary");
+          assert.strictEqual(m1CompactionItem.turnItem.beforeTokenCount, 42000);
+          assert.strictEqual(m1CompactionItem.turnItem.afterTokenCount, 8000);
+        }
+        const m1Terminal = m1TurnEvents.find((e) => e.type === "turn.terminal");
+        assert.isDefined(m1Terminal);
+        assert.strictEqual(
+          m1Terminal?.type === "turn.terminal" ? m1Terminal.status : undefined,
+          "completed",
+        );
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
 });
