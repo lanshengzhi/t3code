@@ -3,15 +3,19 @@ import * as NodeURL from "node:url";
 import { storage } from "@clerk/electron/storage";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import { msg } from "gt-i18n";
 
 import { codexAuthDeliveryUrl, readCodexAuthHandoff } from "@t3tools/shared/codexAuthHandoff";
 import { receiveCodexAuthCallback, CodexAuthCallbackError } from "./CodexAuthCallback.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
+import { m } from "../i18n/messages.ts";
 import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
 import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
 import { readPairingAppLink } from "@t3tools/shared/remote";
@@ -85,6 +89,135 @@ export const desktopClerkFrontendApiHostname = resolveDesktopClerkFrontendApiHos
     : __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__,
 );
 
+const INSTANCE_OWNER_FILE = "instance-owner.json";
+
+const SingleInstanceMetadata = Schema.Struct({
+  stageLabel: Schema.Literals(["Dev", "Beta", "Nightly"]),
+  displayName: Schema.String,
+});
+const decodeSingleInstanceMetadata = Schema.decodeUnknownOption(SingleInstanceMetadata);
+
+const SingleInstanceOwner = Schema.Struct({
+  pid: Schema.Int,
+  stageLabel: Schema.Literals(["Dev", "Beta", "Nightly"]),
+  displayName: Schema.String,
+  appVersion: Schema.String,
+});
+const SingleInstanceOwnerJson = Schema.fromJsonString(SingleInstanceOwner);
+const decodeSingleInstanceOwner = Schema.decodeUnknownOption(SingleInstanceOwnerJson);
+const encodeSingleInstanceOwner = Schema.encodeUnknownOption(SingleInstanceOwnerJson);
+
+const LegacyServerRuntimeOwner = Schema.Struct({
+  pid: Schema.Int,
+  serviceManaged: Schema.optional(Schema.Boolean),
+  serverVersion: Schema.optional(Schema.String),
+});
+const decodeLegacyServerRuntimeOwner = Schema.decodeUnknownOption(
+  Schema.fromJsonString(LegacyServerRuntimeOwner),
+);
+
+const isProcessAlive = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+};
+
+const hasForwardedLaunchLink = (argv: readonly string[], isDevelopment: boolean): boolean => {
+  const expectedOrigin = `${ElectronProtocol.getDesktopScheme(isDevelopment)}://app`;
+  return argv.some((value) => {
+    const returnUrl = providerAuthReturnUrl(value);
+    return (
+      readCodexAuthHandoff(value, isDevelopment) != null ||
+      Boolean(returnUrl?.startsWith(`${expectedOrigin}/`)) ||
+      promptLinkAppPath(value) !== null ||
+      readPairingAppLink(value) !== null ||
+      DesktopWebLinks.isWebLink(value)
+    );
+  });
+};
+
+const readRunningInstanceOwner = Effect.fn("desktop.clerk.readRunningInstanceOwner")(function* (
+  userDataPath: string,
+  environment: Pick<DesktopEnvironment.DesktopEnvironment["Service"], "isDevelopment" | "stateDir">,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const ownerRaw = yield* fileSystem
+    .readFileString(path.join(userDataPath, INSTANCE_OWNER_FILE))
+    .pipe(Effect.option);
+  const recordedOwner = Option.flatMap(ownerRaw, decodeSingleInstanceOwner).pipe(
+    Option.filter((owner) => isProcessAlive(owner.pid)),
+  );
+  if (Option.isSome(recordedOwner)) {
+    return Option.some({
+      stageLabel: recordedOwner.value.stageLabel,
+      displayName: recordedOwner.value.displayName,
+    });
+  }
+
+  // Older builds do not write instance-owner.json; their local server still records its version.
+  const serverRaw = yield* fileSystem
+    .readFileString(path.join(environment.stateDir, "server-runtime.json"))
+    .pipe(Effect.option);
+  return Option.flatMap(serverRaw, decodeLegacyServerRuntimeOwner).pipe(
+    Option.filter(
+      (owner) =>
+        owner.serviceManaged !== true &&
+        isProcessAlive(owner.pid) &&
+        typeof owner.serverVersion === "string" &&
+        owner.serverVersion.trim().length > 0,
+    ),
+    Option.map((owner) => {
+      const branding = DesktopEnvironment.resolveDesktopAppBranding({
+        isDevelopment: environment.isDevelopment,
+        appVersion: owner.serverVersion!,
+      });
+      return {
+        stageLabel: branding.stageLabel,
+        displayName: branding.displayName,
+      };
+    }),
+  );
+});
+
+const acquireInstanceOwnerRecord = Effect.fn("desktop.clerk.acquireInstanceOwnerRecord")(function* (
+  userDataPath: string,
+  environment: Pick<
+    DesktopEnvironment.DesktopEnvironment["Service"],
+    "branding" | "displayName" | "appVersion"
+  >,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const ownerPath = path.join(userDataPath, INSTANCE_OWNER_FILE);
+  const encoded = encodeSingleInstanceOwner({
+    pid: process.pid,
+    stageLabel: environment.branding.stageLabel,
+    displayName: environment.displayName,
+    appVersion: environment.appVersion,
+  });
+  if (Option.isNone(encoded)) return;
+  yield* Effect.acquireRelease(
+    fileSystem
+      .makeDirectory(userDataPath, { recursive: true })
+      .pipe(Effect.andThen(fileSystem.writeFileString(ownerPath, encoded.value)), Effect.ignore),
+    () =>
+      fileSystem.readFileString(ownerPath).pipe(
+        Effect.option,
+        Effect.map((raw) => Option.flatMap(raw, decodeSingleInstanceOwner)),
+        Effect.flatMap((owner) =>
+          Option.isSome(owner) && owner.value.pid === process.pid
+            ? fileSystem.remove(ownerPath, { force: true }).pipe(Effect.ignore)
+            : Effect.void,
+        ),
+      ),
+  );
+});
+
 function createDesktopClerkBridge(tokenDirectory: string, isDevelopment: boolean) {
   return createClerkBridge({
     storage: storage({ path: tokenDirectory }),
@@ -101,6 +234,7 @@ function createDesktopClerkBridge(tokenDirectory: string, isDevelopment: boolean
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const electronApp = yield* ElectronApp.ElectronApp;
+  const electronDialog = yield* ElectronDialog.ElectronDialog;
   const shell = yield* ElectronShell.ElectronShell;
   const path = yield* Path.Path;
 
@@ -109,23 +243,57 @@ export const make = Effect.gen(function* () {
   yield* electronApp.setPath("userData", userDataPath);
 
   // Clerk skips the profile lock on macOS. Interrupt before runtime construction because quit is asynchronous.
-  if (!(yield* electronApp.requestSingleInstanceLock)) {
+  if (
+    !(yield* electronApp.requestSingleInstanceLock({
+      stageLabel: environment.branding.stageLabel,
+      displayName: environment.displayName,
+    }))
+  ) {
+    const args = yield* HostProcess.Arguments;
+    if (!hasForwardedLaunchLink(args, environment.isDevelopment)) {
+      const runningOwner = yield* readRunningInstanceOwner(userDataPath, environment);
+      if (
+        Option.isSome(runningOwner) &&
+        runningOwner.value.stageLabel !== environment.branding.stageLabel
+      ) {
+        const runningApp = runningOwner.value.displayName;
+        const requestedApp = environment.displayName;
+        yield* electronDialog.showErrorBox(
+          m(msg`${{ runningApp }} is already running`),
+          m(
+            msg`${{ requestedApp }} shares this profile with ${{ runningApp }}. Quit ${{ runningApp }} first, then open ${{ requestedApp }}.`,
+          ),
+        );
+      }
+    }
     yield* electronApp.quit;
     return yield* Effect.interrupt;
   }
+  yield* acquireInstanceOwnerRecord(userDataPath, environment);
   // Chromium opens these caches at the first event-loop turn, before ready.
   yield* DesktopUserData.clearStaleGpuCaches({
     userDataPath,
     electronVersion: process.versions.electron,
   });
 
-  const pendingSecondInstances: Array<readonly string[]> = [];
-  let handleSecondInstance = (argv: readonly string[]) => {
-    pendingSecondInstances.push(argv);
+  const pendingSecondInstances: Array<{
+    readonly argv: readonly string[];
+    readonly additionalData: unknown;
+  }> = [];
+  let handleSecondInstance = (argv: readonly string[], additionalData?: unknown) => {
+    pendingSecondInstances.push({ argv, additionalData });
   };
-  yield* electronApp.on("second-instance", (_event: unknown, argv: readonly string[]) => {
-    handleSecondInstance(argv);
-  });
+  yield* electronApp.on(
+    "second-instance",
+    (
+      _event: unknown,
+      argv: readonly string[],
+      _workingDirectory?: string,
+      additionalData?: unknown,
+    ) => {
+      handleSecondInstance(argv, additionalData);
+    },
+  );
   // macOS hands a launch link to open-url, which can fire before configure runs.
   const pendingOpenUrls: Array<string> = [];
   let handleOpenUrl = (url: string) => {
@@ -239,12 +407,19 @@ export const make = Effect.gen(function* () {
         event.preventDefault();
         void runPromise(webLinks.receive(NodeURL.pathToFileURL(path).href));
       });
-      handleSecondInstance = (argv) => {
+      handleSecondInstance = (argv, additionalData) => {
         if (
           argv?.some(
             (value) =>
               startProviderAuthHandoff(value) || resumeProviderAuth(value) || openAppLink(value),
           )
+        )
+          return;
+        // Another build channel is showing its conflict dialog; revealing this window would cover it.
+        const incoming = decodeSingleInstanceMetadata(additionalData);
+        if (
+          Option.isSome(incoming) &&
+          incoming.value.stageLabel !== environment.branding.stageLabel
         )
           return;
         void runPromise(
@@ -254,7 +429,9 @@ export const make = Effect.gen(function* () {
           }),
         );
       };
-      for (const argv of pendingSecondInstances.splice(0)) handleSecondInstance(argv);
+      for (const entry of pendingSecondInstances.splice(0)) {
+        handleSecondInstance(entry.argv, entry.additionalData);
+      }
     }).pipe(Effect.withSpan("desktop.clerk.configure")),
   });
 });

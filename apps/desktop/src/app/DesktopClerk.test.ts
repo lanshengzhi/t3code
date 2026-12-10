@@ -20,7 +20,7 @@ afterAll(() => {
 const { createClerkBridgeMock, requestSingleInstanceLockMock, storageAdapter, storageMock } =
   vi.hoisted(() => ({
     createClerkBridgeMock: vi.fn(),
-    requestSingleInstanceLockMock: vi.fn(() => true),
+    requestSingleInstanceLockMock: vi.fn((_additionalData?: Record<string, unknown>) => true),
     storageAdapter: {
       getItem: vi.fn(),
       setItem: vi.fn(),
@@ -39,6 +39,7 @@ vi.mock("@clerk/electron/storage", () => ({
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as ElectronApp from "../electron/ElectronApp.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopClerk from "./DesktopClerk.ts";
@@ -57,6 +58,9 @@ const layerDesktopClerk = (
   platform: NodeJS.Platform = "darwin",
   fileSystemLayer: Layer.Layer<FileSystem.FileSystem> = FileSystem.layerNoop({
     exists: () => Effect.succeed(false),
+    makeDirectory: () => Effect.void,
+    writeFileString: () => Effect.void,
+    remove: () => Effect.void,
   }),
   shell: ElectronShell.ElectronShell["Service"] = {
     openExternal: () => Effect.succeed(true),
@@ -66,11 +70,21 @@ const layerDesktopClerk = (
   },
   listeners = new Map<string, (...args: unknown[]) => void>(),
   stateDir = clerkStateDir,
+  options: {
+    readonly appVersion?: string;
+    readonly appDataDirectory?: string;
+    readonly errorBoxes?: Array<{ readonly title: string; readonly content: string }>;
+  } = {},
 ) => {
+  const appVersion = options.appVersion ?? "0.1.15";
+  const branding = DesktopEnvironment.resolveDesktopAppBranding({ isDevelopment, appVersion });
   const environment = DesktopEnvironment.DesktopEnvironment.of({
     stateDir,
     isDevelopment,
-    appDataDirectory: "/tmp/app-data",
+    appVersion,
+    branding,
+    displayName: branding.displayName,
+    appDataDirectory: options.appDataDirectory ?? "/tmp/app-data",
     platform,
   } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]);
 
@@ -79,10 +93,11 @@ const layerDesktopClerk = (
       Effect.sync(() => {
         events.push(`setPath:${name}:${value}`);
       }),
-    requestSingleInstanceLock: Effect.sync(() => {
-      events.push("requestSingleInstanceLock");
-      return requestSingleInstanceLockMock();
-    }),
+    requestSingleInstanceLock: (additionalData?: Record<string, unknown>) =>
+      Effect.sync(() => {
+        events.push("requestSingleInstanceLock");
+        return requestSingleInstanceLockMock(additionalData);
+      }),
     quit: Effect.sync(() => {
       events.push("quit");
     }),
@@ -99,12 +114,21 @@ const layerDesktopClerk = (
       ).pipe(Effect.asVoid),
   } as unknown as ElectronApp.ElectronApp["Service"];
 
+  const electronDialog = {
+    showErrorBox: (title: string, content: string) =>
+      Effect.sync(() => {
+        events.push(`showErrorBox:${title}`);
+        options.errorBoxes?.push({ title, content });
+      }),
+  } as unknown as ElectronDialog.ElectronDialog["Service"];
+
   return DesktopClerk.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         NodePathLayer.layerPosix,
         Layer.succeed(DesktopEnvironment.DesktopEnvironment, environment),
         Layer.succeed(ElectronApp.ElectronApp, electronApp),
+        Layer.succeed(ElectronDialog.ElectronDialog, electronDialog),
         Layer.succeed(ElectronShell.ElectronShell, shell),
         fileSystemLayer,
       ),
@@ -287,6 +311,207 @@ describe("DesktopClerk", () => {
         assert.equal(createClerkBridgeMock.mock.calls.length, 0);
         assert.equal(storageMock.mock.calls.length, 0);
       }),
+  );
+
+  it.effect.each([
+    {
+      name: "recorded instance-owner.json",
+      seed: (appDataDir: string, _stateDir: string) => {
+        const userData = NodePath.join(appDataDir, "t3code-v2");
+        NodeFS.mkdirSync(userData, { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(userData, "instance-owner.json"),
+          JSON.stringify({
+            pid: process.pid,
+            stageLabel: "Beta",
+            displayName: "T3 Code (Beta)",
+            appVersion: "0.1.15",
+          }),
+        );
+      },
+    },
+    {
+      name: "legacy server-runtime.json from an older build",
+      seed: (_appDataDir: string, stateDir: string) => {
+        NodeFS.writeFileSync(
+          NodePath.join(stateDir, "server-runtime.json"),
+          JSON.stringify({
+            version: 1,
+            pid: process.pid,
+            port: 3773,
+            serverVersion: "0.1.15",
+          }),
+        );
+      },
+    },
+  ])("explains when another build channel already holds the profile lock ($name)", ({ seed }) =>
+    Effect.gen(function* () {
+      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-clerk-conflict-"));
+      try {
+        const appDataDir = NodePath.join(root, "app-data");
+        const stateDir = NodePath.join(root, "state");
+        NodeFS.mkdirSync(stateDir, { recursive: true });
+        seed(appDataDir, stateDir);
+
+        requestSingleInstanceLockMock.mockReturnValueOnce(false);
+        const events: string[] = [];
+        const errorBoxes: Array<{ readonly title: string; readonly content: string }> = [];
+        const exit = yield* Effect.exit(
+          Effect.scoped(
+            Layer.build(
+              layerDesktopClerk(
+                false,
+                events,
+                "darwin",
+                DesktopPreReadyFileSystem.layer,
+                undefined,
+                undefined,
+                stateDir,
+                {
+                  appVersion: "0.1.16-nightly.20261209.6001",
+                  appDataDirectory: appDataDir,
+                  errorBoxes,
+                },
+              ),
+            ),
+          ),
+        ).pipe(Effect.provideService(HostProcess.Arguments, ["T3 Code (Nightly)"]));
+
+        assert.isTrue(Exit.hasInterrupts(exit));
+        assert.deepEqual(errorBoxes, [
+          {
+            title: "T3 Code (Beta) is already running",
+            content:
+              "T3 Code (Nightly) shares this profile with T3 Code (Beta). Quit T3 Code (Beta) first, then open T3 Code (Nightly).",
+          },
+        ]);
+        assert.deepEqual(events, [
+          `setPath:userData:${NodePath.join(appDataDir, "t3code-v2")}`,
+          "requestSingleInstanceLock",
+          "showErrorBox:T3 Code (Beta) is already running",
+          "quit",
+        ]);
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect(
+    "stays silent when the same channel holds the lock or when forwarding a launch link",
+    () =>
+      Effect.gen(function* () {
+        const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-clerk-silent-"));
+        try {
+          const appDataDir = NodePath.join(root, "app-data");
+          const userData = NodePath.join(appDataDir, "t3code-v2");
+          NodeFS.mkdirSync(userData, { recursive: true });
+          NodeFS.writeFileSync(
+            NodePath.join(userData, "instance-owner.json"),
+            JSON.stringify({
+              pid: process.pid,
+              stageLabel: "Beta",
+              displayName: "T3 Code (Beta)",
+              appVersion: "0.1.15",
+            }),
+          );
+
+          const errorBoxes: Array<{ readonly title: string; readonly content: string }> = [];
+          requestSingleInstanceLockMock.mockReturnValueOnce(false);
+          yield* Effect.exit(
+            Effect.scoped(
+              Layer.build(
+                layerDesktopClerk(
+                  false,
+                  [],
+                  "darwin",
+                  DesktopPreReadyFileSystem.layer,
+                  undefined,
+                  undefined,
+                  root,
+                  {
+                    appVersion: "0.1.15",
+                    appDataDirectory: appDataDir,
+                    errorBoxes,
+                  },
+                ),
+              ),
+            ),
+          ).pipe(Effect.provideService(HostProcess.Arguments, ["T3 Code (Beta)"]));
+
+          requestSingleInstanceLockMock.mockReturnValueOnce(false);
+          yield* Effect.exit(
+            Effect.scoped(
+              Layer.build(
+                layerDesktopClerk(
+                  false,
+                  [],
+                  "darwin",
+                  DesktopPreReadyFileSystem.layer,
+                  undefined,
+                  undefined,
+                  root,
+                  {
+                    appVersion: "0.1.16-nightly.20261209.6001",
+                    appDataDirectory: appDataDir,
+                    errorBoxes,
+                  },
+                ),
+              ),
+            ),
+          ).pipe(
+            Effect.provideService(HostProcess.Arguments, [
+              "T3 Code (Nightly)",
+              "t3code://new?prompt=hi",
+            ]),
+          );
+
+          assert.deepEqual(errorBoxes, []);
+        } finally {
+          NodeFS.rmSync(root, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "does not reveal the running window when another build channel hits the lock without a link",
+    () => {
+      storageMock.mockReturnValue(storageAdapter);
+      createClerkBridgeMock.mockReturnValue({ cleanup: vi.fn(), isPrimaryInstance: true });
+      const listeners = new Map<string, (...args: unknown[]) => void>();
+      const reveal = vi.fn();
+      const electronApp = {
+        on: (name: string, listener: (...args: unknown[]) => void) =>
+          Effect.sync(() => {
+            listeners.set(name, listener);
+          }),
+      } as unknown as ElectronApp.ElectronApp["Service"];
+      const electronWindow = {
+        currentMainOrFirst: Effect.succeedSome({ id: 1 }),
+        reveal: () => Effect.sync(reveal),
+      } as unknown as ElectronWindow.ElectronWindow["Service"];
+
+      return Effect.gen(function* () {
+        const clerk = yield* DesktopClerk.DesktopClerk;
+        yield* clerk.configure;
+        listeners.get("second-instance")!({}, ["T3 Code (Nightly)"], "/tmp", {
+          stageLabel: "Nightly",
+          displayName: "T3 Code (Nightly)",
+        });
+        yield* Effect.yieldNow;
+        assert.equal(reveal.mock.calls.length, 0);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerDesktopClerk(false, [], "darwin", undefined, undefined, listeners, clerkStateDir, {
+            appVersion: "0.1.15",
+          }),
+        ),
+        Effect.provideService(ElectronApp.ElectronApp, electronApp),
+        Effect.provideService(ElectronWindow.ElectronWindow, electronWindow),
+        Effect.provideService(DesktopWebLinks.DesktopWebLinks, ignoreWebLinks),
+      );
+    },
   );
 });
 
