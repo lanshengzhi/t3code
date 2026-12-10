@@ -34,6 +34,13 @@ const PIKE_PRESENTATION = {
   supportsConversationRollback: false,
 } as const;
 
+function buildPikePresentation(capabilities?: ReadonlyArray<string>) {
+  return {
+    ...PIKE_PRESENTATION,
+    supportsConversationRollback: capabilities?.includes("branch_rollback") === true,
+  } as const;
+}
+
 const PIKE_SETUP = {
   canAuthenticate: false,
   canInstall: false,
@@ -255,6 +262,8 @@ export const checkPikeProviderStatus = Effect.fn("PikeStatus.checkProviderStatus
   const readyProviders = probe.providers.filter((provider) => provider.ready);
   const diagnosticSummary = summarizeWarningDiagnostics(probe.diagnostics);
 
+  const presentation = buildPikePresentation(probe.capabilities);
+
   if (readyProviders.length === 0) {
     const message = diagnosticSummary
       ? `${UNAUTHENTICATED_CLI_HINT} ${diagnosticSummary}`
@@ -264,7 +273,7 @@ export const checkPikeProviderStatus = Effect.fn("PikeStatus.checkProviderStatus
       snapshot: withPikeDraftDefaults(
         buildServerProvider({
           driver: PIKE_DRIVER_KIND,
-          presentation: PIKE_PRESENTATION,
+          presentation,
           enabled: true,
           checkedAt,
           models,
@@ -293,7 +302,7 @@ export const checkPikeProviderStatus = Effect.fn("PikeStatus.checkProviderStatus
     snapshot: withPikeDraftDefaults(
       buildServerProvider({
         driver: PIKE_DRIVER_KIND,
-        presentation: PIKE_PRESENTATION,
+        presentation,
         enabled: true,
         checkedAt,
         models,

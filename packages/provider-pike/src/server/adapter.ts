@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- deterministic SHA-256 handoff idempotency key for inject_history.
+import * as NodeCrypto from "node:crypto";
 import {
   ProviderDriverKind,
   type ModelSelection,
@@ -38,6 +40,7 @@ import {
   type PikeHostProtocolError,
 } from "./hostProtocolClient.ts";
 import type {
+  PikeContextHandoffMessageWire,
   PikeExecutionPolicySpecWire,
   PikeHistoryProjection,
   PikeInboundEventFrame,
@@ -51,7 +54,7 @@ import {
   indexPikeMcpServers,
   type PikeMcpSessionBundle,
 } from "./mcpInjection.ts";
-import { PikeTurnProjector } from "./projection.ts";
+import { PikeTurnProjector, projectPikeThreadSnapshot } from "./projection.ts";
 import {
   PIKE_T3_MCP_SERVER_NAME,
   buildMcpElicitationHostResult,
@@ -75,6 +78,7 @@ const DEFAULT_MCP_AUTH_REFRESH_TIMEOUT_MS = 5_000;
 
 const POST_GENESIS_CODEMODE_REJECT_REASON =
   "Codemode cannot change after turn 1 because Pike freezes tool declarations at Session Genesis to preserve prompt KV caching. Start a new thread to change codemode.";
+const encodeHandoffPayload = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const PIKE_CAPABILITIES_M1 = {
   runtimePolicy: {
@@ -178,9 +182,31 @@ function buildPikeCapabilities(
   const capSet = new Set(negotiatedCapabilities ?? []);
   const hasPlanMode = capSet.has("plan_mode");
   const hasStructuredQuestions = capSet.has("structured_questions");
+  const hasBranchRollback = capSet.has("branch_rollback");
+  const hasForkSession = capSet.has("fork_session");
+  const hasReadThreadSnapshot =
+    hasBranchRollback ||
+    hasForkSession ||
+    capSet.has("context_handoff") ||
+    hasPlanMode ||
+    hasStructuredQuestions;
 
   return {
     ...PIKE_CAPABILITIES_M1,
+    threads: {
+      ...PIKE_CAPABILITIES_M1.threads,
+      canReadThreadSnapshot: hasReadThreadSnapshot,
+      canRollbackThread: hasBranchRollback,
+      canForkThread: hasForkSession,
+      canForkFromTurn: hasForkSession,
+      canForkWhileSourceRunning: hasForkSession,
+      canForkFromSubagentThread: false,
+    },
+    turns: {
+      ...PIKE_CAPABILITIES_M1.turns,
+      activeSteeringAcceptsAttachments: true,
+      activeSteeringDuringCompaction: true,
+    },
     streaming: {
       ...PIKE_CAPABILITIES_M1.streaming,
       streamsPlanText: hasPlanMode,
@@ -191,6 +217,13 @@ function buildPikeCapabilities(
       emitsProposedPlan: hasPlanMode,
       supportsStructuredQuestions: hasStructuredQuestions,
       planDeltasHaveItemIds: hasPlanMode,
+    },
+    checkpointing: {
+      ...PIKE_CAPABILITIES_M1.checkpointing,
+      appCanCheckpointFilesystem: hasBranchRollback,
+      providerCanRollbackConversation: hasBranchRollback,
+      providerRollbackReturnsSnapshot: hasBranchRollback,
+      providerCanReadConversationSnapshot: hasReadThreadSnapshot,
     },
   };
 }
@@ -1415,6 +1448,45 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           projector.setProviderThread(thread);
           return thread;
         }),
+        injectHistory: Effect.fn("PikeAdapterV2.injectHistory")(function* (input) {
+          if (!negotiatedCapabilities.has("context_handoff")) {
+            return false;
+          }
+          const messages: Array<PikeContextHandoffMessageWire> = input.messages
+            .filter((msg) => msg.text.trim().length > 0)
+            .map((msg) => ({
+              role: msg.role,
+              text: msg.text,
+            }));
+          const trimmedContext = input.context.trim();
+          const digest = NodeCrypto.createHash("sha256")
+            .update(
+              encodeHandoffPayload({
+                providerThreadId: input.providerThread.id,
+                context: trimmedContext,
+                messages,
+              }),
+            )
+            .digest("hex");
+          const handoffId = `t3-handoff-${digest.slice(0, 32)}`;
+          yield* client
+            .injectHistory({
+              handoffId,
+              ...(trimmedContext.length > 0 ? { context: trimmedContext } : {}),
+              messages,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver: PIKE_PROVIDER,
+                    detail: "Failed to inject Pike conversation handoff history.",
+                    cause,
+                  }),
+              ),
+            );
+          return true;
+        }),
         startTurn: Effect.fn("PikeAdapterV2.startTurn")(function* (input) {
           if (pendingModelSwitch !== undefined && projector.state.activeTurn === null) {
             yield* executeDeferredModelSwitch().pipe(
@@ -1468,6 +1540,37 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           );
           const confirmEvents = projector.confirmTurnNativeId(result.turnId);
           yield* emitEvents([...preStartEvents, ...confirmEvents]);
+        }),
+        compactThread: Effect.fn("PikeAdapterV2.compactThread")(function* (input) {
+          if (pendingModelSwitch !== undefined && projector.state.activeTurn === null) {
+            yield* executeDeferredModelSwitch().pipe(
+              Effect.mapError((cause) => makeTurnStartError(input, cause)),
+            );
+          }
+          yield* syncExecutionPolicy(input.runtimePolicy).pipe(
+            Effect.andThen(syncPlanMode(input.runtimePolicy)),
+            Effect.andThen(syncMcpServers()),
+            Effect.andThen(applyLiveSelectionOptions(currentSelection, input.modelSelection, true)),
+            Effect.mapError((cause) => makeTurnStartError(input, cause)),
+          );
+          const turnNow = yield* DateTime.now;
+          const preStartEvents = projector.beginTurn({
+            turnInput: input,
+            nativeTurnId: undefined,
+            now: turnNow,
+            manualCompaction: true,
+          });
+          yield* emitEvents(preStartEvents);
+
+          const rawText = input.message.text.trim();
+          const instructions = rawText.toLowerCase().startsWith("/compact")
+            ? rawText.slice("/compact".length).trim()
+            : rawText;
+
+          yield* client.compactSession(instructions.length > 0 ? { instructions } : undefined).pipe(
+            Effect.tapError(() => Effect.sync(() => projector.rollbackTurn(input.runId))),
+            Effect.mapError((cause) => makeTurnStartError(input, cause)),
+          );
         }),
         steerTurn: Effect.fn("PikeAdapterV2.steerTurn")(function* (input) {
           if (input.modelSelection !== undefined) {
@@ -1645,32 +1748,200 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             );
           },
         ),
-        readThreadSnapshot: ({ providerThread }) =>
-          Effect.fail(
-            new ProviderAdapter.ProviderAdapterReadThreadSnapshotError({
-              driver: PIKE_PROVIDER,
-              providerThreadId: providerThread.id,
-              cause: new Error(
-                "Pike external thread snapshot import is not enabled in Milestone 1.",
-              ),
-            }),
-          ),
-        rollbackThread: ({ providerThread }) =>
-          Effect.fail(
+        readThreadSnapshot: Effect.fn("PikeAdapterV2.readThreadSnapshot")(function* ({
+          providerThread,
+        }) {
+          const history = yield* client.getHistory().pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterReadThreadSnapshotError({
+                  driver: PIKE_PROVIDER,
+                  providerThreadId: providerThread.id,
+                  cause,
+                }),
+            ),
+          );
+          const snapNow = yield* DateTime.now;
+          return projectPikeThreadSnapshot({
+            snapshot: history.snapshot,
+            providerThread,
+            fallbackThreadId: sessionInput.threadId,
+            providerSessionId: sessionInput.providerSessionId,
+            idAllocator,
+            driver: PIKE_PROVIDER,
+            existingRequestIdByInteractionId: projector.state.requestIdByInteractionId,
+            now: snapNow,
+          });
+        }),
+        rollbackThread: Effect.fn("PikeAdapterV2.rollbackThread")(function* (input) {
+          const rollbackError = (cause: unknown) =>
             new ProviderAdapter.ProviderAdapterRollbackThreadError({
               driver: PIKE_PROVIDER,
-              providerThreadId: providerThread.id,
-              cause: new Error("Pike conversation rollback is not enabled in Milestone 1."),
-            }),
-          ),
-        forkThread: ({ sourceProviderThread }) =>
-          Effect.fail(
+              providerThreadId: input.providerThread.id,
+              cause,
+            });
+
+          if (!negotiatedCapabilities.has("branch_rollback")) {
+            return yield* rollbackError(
+              new Error(
+                "Pike binary does not advertise 'branch_rollback' capability (Milestone 1 binary).",
+              ),
+            );
+          }
+
+          if (input.target.type === "provider_turn") {
+            const turnId = input.target.providerTurn.nativeTurnRef?.nativeId?.trim();
+            if (!turnId || turnId.length === 0) {
+              return yield* rollbackError(
+                new Error(
+                  `Cannot roll back Pike thread without a native turn id on providerTurn '${input.target.providerTurn.id}'.`,
+                ),
+              );
+            }
+            yield* client
+              .switchBranch({
+                turnId,
+                stopBackgroundJobs: true,
+              })
+              .pipe(Effect.mapError(rollbackError));
+          } else {
+            yield* client
+              .switchBranch({
+                recordId: null,
+                stopBackgroundJobs: true,
+              })
+              .pipe(Effect.mapError(rollbackError));
+            projector.state.hasCommittedGenesis = false;
+            genesisEntry.hasCommittedGenesis = false;
+            committedGenesisThreads.delete(sessionInput.threadId);
+            projector.state.retainedTurnIds.clear();
+          }
+
+          const history = yield* client.getHistory().pipe(Effect.mapError(rollbackError));
+          projector.state.hasCommittedGenesis = history.snapshot.has_committed_genesis;
+          genesisEntry.hasCommittedGenesis = history.snapshot.has_committed_genesis;
+          if (history.snapshot.has_committed_genesis) {
+            committedGenesisThreads.add(sessionInput.threadId);
+          } else {
+            committedGenesisThreads.delete(sessionInput.threadId);
+          }
+          projector.state.retainedTurnIds.clear();
+          for (const tid of history.snapshot.retained_turn_ids ?? []) {
+            if (tid.trim().length > 0) {
+              projector.state.retainedTurnIds.add(tid.trim());
+            }
+          }
+          if (history.snapshot.plan_mode !== undefined) {
+            projector.state.planMode = history.snapshot.plan_mode;
+          }
+
+          const rollbackNow = yield* DateTime.now;
+          return projectPikeThreadSnapshot({
+            snapshot: history.snapshot,
+            providerThread: input.providerThread,
+            fallbackThreadId: sessionInput.threadId,
+            providerSessionId: sessionInput.providerSessionId,
+            idAllocator,
+            driver: PIKE_PROVIDER,
+            existingRequestIdByInteractionId: projector.state.requestIdByInteractionId,
+            now: rollbackNow,
+          });
+        }),
+        forkThread: Effect.fn("PikeAdapterV2.forkThread")(function* (input) {
+          const forkError = (cause: unknown) =>
             new ProviderAdapter.ProviderAdapterForkThreadError({
               driver: PIKE_PROVIDER,
-              providerThreadId: sourceProviderThread.id,
-              cause: new Error("Pike thread forking is not enabled in Milestone 1."),
-            }),
-          ),
+              providerThreadId: input.sourceProviderThread.id,
+              cause,
+            });
+
+          if (!negotiatedCapabilities.has("fork_session")) {
+            return yield* forkError(
+              new Error(
+                "Pike binary does not advertise 'fork_session' capability (Milestone 1 binary).",
+              ),
+            );
+          }
+
+          let upToTurnId: string | undefined;
+          if (input.providerTurnId !== undefined) {
+            const matchedTurn = (input.sourceProviderTurns ?? []).find(
+              (turn) => turn.id === input.providerTurnId,
+            );
+            const nativeTurnId = matchedTurn?.nativeTurnRef?.nativeId?.trim();
+            if (!nativeTurnId || nativeTurnId.length === 0) {
+              return yield* forkError(
+                new Error(
+                  `Cannot fork Pike thread at turn '${input.providerTurnId}' without a native turn id.`,
+                ),
+              );
+            }
+            upToTurnId = nativeTurnId;
+          }
+
+          const targetCwd = input.runtimePolicy?.cwd?.trim() || undefined;
+          const daemonSocket = yield* supervisor.runningSocketPath;
+          const forked =
+            daemonSocket !== undefined
+              ? yield* supervisor
+                  .forkSession({
+                    sourceKey: daemonKey,
+                    ...(upToTurnId !== undefined ? { upToTurnId } : {}),
+                    ...(targetCwd !== undefined ? { targetCwd } : {}),
+                  })
+                  .pipe(Effect.mapError(forkError))
+              : yield* client
+                  .forkSession({
+                    ...(upToTurnId !== undefined ? { upToTurnId } : {}),
+                    ...(targetCwd !== undefined ? { targetCwd } : {}),
+                  })
+                  .pipe(Effect.mapError(forkError));
+
+          const nativeThreadId = forked.sessionLocator || forked.sessionId;
+          const forkedThreadId = idAllocator.derive.providerThread({
+            driver: PIKE_PROVIDER,
+            nativeThreadId,
+            providerInstanceId: options.instanceId,
+          });
+          const forkNow = yield* DateTime.now;
+          return {
+            id: forkedThreadId,
+            driver: PIKE_PROVIDER,
+            providerInstanceId: options.instanceId,
+            providerSessionId: null,
+            appThreadId: input.targetThreadId,
+            ownerNodeId: input.ownerNodeId ?? null,
+            nativeThreadRef: {
+              driver: PIKE_PROVIDER,
+              nativeId: nativeThreadId,
+              strength: "strong",
+            },
+            nativeConversationHeadRef:
+              forked.activeCursor !== null && forked.activeCursor.trim().length > 0
+                ? {
+                    driver: PIKE_PROVIDER,
+                    nativeId: forked.activeCursor.trim(),
+                    strength: "strong",
+                  }
+                : null,
+            status: "idle",
+            firstRunOrdinal: null,
+            lastRunOrdinal: null,
+            handoffIds: [],
+            forkedFrom: {
+              providerThreadId: input.sourceProviderThread.id,
+              ...(input.providerTurnId !== undefined
+                ? { providerTurnId: input.providerTurnId }
+                : {}),
+            },
+            pendingBackgroundTasks: [],
+            contextUsage: null,
+            nativeMetadata: null,
+            goal: null,
+            createdAt: forkNow,
+            updatedAt: forkNow,
+          } satisfies OrchestrationV2ProviderThread;
+        }),
       } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
     }),
   } satisfies ProviderAdapter.ProviderAdapterV2["Service"];

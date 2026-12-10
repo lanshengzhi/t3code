@@ -12,17 +12,25 @@ import * as Stream from "effect/Stream";
 
 import {
   PIKE_HOST_PROTOCOL_VERSION,
+  decodePikeCompactSessionData,
   decodePikeDaemonAttachData,
+  decodePikeForkSessionData,
+  decodePikeGetSnapshotData,
   decodePikeHasTurnData,
   decodePikeInboundFrame,
   decodePikeInitializeData,
+  decodePikeInjectHistoryData,
   decodePikeResumeRunData,
   decodePikeSetCachePolicyData,
   decodePikeSetPlanModeData,
   decodePikeSetThinkingLevelData,
   decodePikeSubmitPromptData,
+  decodePikeSwitchBranchData,
   decodePikeSwitchModelData,
+  type PikeCompactSessionDataWire,
+  type PikeContextHandoffMessageWire,
   type PikeExecutionPolicySpecWire,
+  type PikeGetSnapshotDataWire,
   type PikeHistoryProjection,
   type PikeInboundEventFrame,
   type PikeMcpReconcileOpWire,
@@ -33,6 +41,7 @@ import {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+const DEFAULT_COMPACT_TIMEOUT_MS = 120_000;
 
 const decodeJsonLine = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
 const encodeJsonLine = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -127,6 +136,42 @@ export interface PikeHostProtocolClient {
     { readonly planMode: boolean; readonly changed: boolean },
     PikeHostProtocolError
   >;
+  readonly switchBranch: (input: {
+    readonly recordId?: string | null;
+    readonly turnId?: string;
+    readonly stopBackgroundJobs?: boolean;
+  }) => Effect.Effect<{ readonly activeCursor: string }, PikeHostProtocolError>;
+  readonly forkSession: (input?: {
+    readonly sourceLocator?: string;
+    readonly sourceKey?: string;
+    readonly upToTurnId?: string;
+    readonly upToEntryId?: string;
+    readonly targetCwd?: string;
+  }) => Effect.Effect<
+    {
+      readonly sessionId: string;
+      readonly sessionLocator: string;
+      readonly activeCursor: string | null;
+    },
+    PikeHostProtocolError
+  >;
+  readonly injectHistory: (input: {
+    readonly handoffId?: string;
+    readonly context?: string;
+    readonly messages: ReadonlyArray<PikeContextHandoffMessageWire>;
+  }) => Effect.Effect<
+    {
+      readonly recordId: string;
+      readonly deduplicated: boolean;
+      readonly activeCursor: string;
+    },
+    PikeHostProtocolError
+  >;
+  readonly compactSession: (input?: {
+    readonly instructions?: string;
+    readonly timeoutMs?: number;
+  }) => Effect.Effect<PikeCompactSessionDataWire, PikeHostProtocolError>;
+  readonly getHistory: () => Effect.Effect<PikeGetSnapshotDataWire, PikeHostProtocolError>;
   // Execution policy, interaction resolution, and ephemeral MCP reconciliation commands:
   readonly setExecutionPolicy: (
     policy: PikeExecutionPolicySpecWire,
@@ -771,6 +816,64 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
         planMode: data.plan_mode,
         changed: data.changed,
       };
+    }),
+    switchBranch: Effect.fn("PikeHostProtocol.switchBranch")(function* (input) {
+      const params: Record<string, unknown> = {};
+      if (input.recordId !== undefined) params.record_id = input.recordId;
+      if (input.turnId !== undefined) params.turn_id = input.turnId;
+      if (input.stopBackgroundJobs !== undefined) {
+        params.stop_background_jobs = input.stopBackgroundJobs;
+      }
+      const raw = yield* sendRequest("switch_branch", params);
+      const data = yield* decodeData("switch_branch", decodePikeSwitchBranchData, raw);
+      return { activeCursor: data.active_cursor };
+    }),
+    forkSession: Effect.fn("PikeHostProtocol.forkSession")(function* (input) {
+      const params: Record<string, unknown> = {};
+      if (input?.sourceLocator !== undefined) params.source_locator = input.sourceLocator;
+      if (input?.sourceKey !== undefined) params.source_key = input.sourceKey;
+      if (input?.upToTurnId !== undefined) params.up_to_turn_id = input.upToTurnId;
+      if (input?.upToEntryId !== undefined) params.up_to_entry_id = input.upToEntryId;
+      if (input?.targetCwd !== undefined) params.target_cwd = input.targetCwd;
+      const raw = yield* sendRequest(
+        "fork_session",
+        Object.keys(params).length > 0 ? params : undefined,
+      );
+      const data = yield* decodeData("fork_session", decodePikeForkSessionData, raw);
+      return {
+        sessionId: data.session_id,
+        sessionLocator: data.session_locator,
+        activeCursor: data.active_cursor,
+      };
+    }),
+    injectHistory: Effect.fn("PikeHostProtocol.injectHistory")(function* (input) {
+      const params: Record<string, unknown> = {
+        messages: input.messages,
+      };
+      if (input.handoffId !== undefined) params.handoff_id = input.handoffId;
+      if (input.context !== undefined) params.context = input.context;
+      const raw = yield* sendRequest("inject_history", params);
+      const data = yield* decodeData("inject_history", decodePikeInjectHistoryData, raw);
+      return {
+        recordId: data.record_id,
+        deduplicated: data.deduplicated,
+        activeCursor: data.active_cursor,
+      };
+    }),
+    compactSession: Effect.fn("PikeHostProtocol.compactSession")(function* (input) {
+      const instructions = input?.instructions?.trim();
+      const params =
+        instructions !== undefined && instructions.length > 0 ? { instructions } : undefined;
+      const raw = yield* sendRequest(
+        "compact_session",
+        params,
+        input?.timeoutMs ?? DEFAULT_COMPACT_TIMEOUT_MS,
+      );
+      return yield* decodeData("compact_session", decodePikeCompactSessionData, raw);
+    }),
+    getHistory: Effect.fn("PikeHostProtocol.getHistory")(function* () {
+      const raw = yield* sendRequest("get_history");
+      return yield* decodeData("get_history", decodePikeGetSnapshotData, raw);
     }),
     setExecutionPolicy: (policy) => sendRequest("set_execution_policy", { policy }),
     reconcileMcpServers: (operations) =>
