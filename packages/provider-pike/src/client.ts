@@ -11,8 +11,10 @@ export const pikeClient = defineProviderClient({
     viewBox: "0 0 24 24",
     fill: { light: "#0F0F0F", dark: "#F5F5F5" },
     paths: [
+      // Forward-thrusting "P" whose bowl tapers into a pike's lance tip.
       {
-        d: "M12 2L17.5 11.5L13.25 10.25V22H10.75V10.25L6.5 11.5L12 2Z",
+        d: "M3.5 21L7 3H12.8L21.5 9L13.8 14.5H9.8L7.8 21H3.5ZM10.5 6.5L9.1 11.5H12.3L16.2 9L12.5 6.5H10.5Z",
+        fillRule: "evenodd",
       },
     ],
   },
