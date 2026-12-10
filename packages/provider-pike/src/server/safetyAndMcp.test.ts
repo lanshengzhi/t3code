@@ -45,7 +45,11 @@ import * as Stream from "effect/Stream";
 
 import { PikeSettings } from "../settings.ts";
 import { PikeMcpAuthRefreshError, makePikeAdapterV2 } from "./adapter.ts";
-import { buildPikeExecutionPolicySpec, buildToolPolicyRule } from "./safety.ts";
+import {
+  PIKE_T3_PLAN_MODE_ALLOWED_TOOLS,
+  buildPikeExecutionPolicySpec,
+  buildToolPolicyRule,
+} from "./safety.ts";
 
 const decodePikeSettings = Schema.decodeSync(PikeSettings);
 const PIKE_INSTANCE_ID = ProviderInstanceId.make("pike");
@@ -382,6 +386,13 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         });
 
         // Verify initial daemon_attach carried approval_required + deduplicated extra_roots (excluding cwd) + t3-code read-only rule.
+        const expectedT3PlanModeToolRules = Object.fromEntries(
+          PIKE_T3_PLAN_MODE_ALLOWED_TOOLS.map((toolName) => [
+            toolName,
+            { allow_in_plan_mode: true },
+          ]),
+        );
+
         const attachFrame = seenFrames.find((f) => f.command === "daemon_attach");
         assert.isDefined(attachFrame);
         const attachSpec = (attachFrame!.params as Record<string, unknown>).session_spec as Record<
@@ -392,7 +403,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           preset: "approval_required",
           extra_roots: [extraRoot],
           mcp_server_rules: {
-            "t3-code": { read_only: "allow", allow_in_plan_mode: true },
+            "t3-code": { read_only: "allow", tool_rules: expectedT3PlanModeToolRules },
           },
         });
 
@@ -498,25 +509,33 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
             preset: "auto_accept_edits",
             extra_roots: [extraRoot],
             mcp_server_rules: {
-              "t3-code": { read_only: "allow", mutating: "allow", allow_in_plan_mode: true },
+              "t3-code": {
+                read_only: "allow",
+                mutating: "allow",
+                tool_rules: expectedT3PlanModeToolRules,
+              },
             },
           },
           {
             preset: "full_access",
             mcp_server_rules: {
-              "t3-code": { allow_in_plan_mode: true },
+              "t3-code": { tool_rules: expectedT3PlanModeToolRules },
             },
           },
           {
             preset: "approval_required",
             mcp_server_rules: {
-              "t3-code": { read_only: "allow", allow_in_plan_mode: true },
+              "t3-code": { read_only: "allow", tool_rules: expectedT3PlanModeToolRules },
             },
           },
           {
             preset: "auto_accept_edits",
             mcp_server_rules: {
-              "t3-code": { read_only: "allow", mutating: "allow", allow_in_plan_mode: true },
+              "t3-code": {
+                read_only: "allow",
+                mutating: "allow",
+                tool_rules: expectedT3PlanModeToolRules,
+              },
             },
           },
         ]);
@@ -2276,20 +2295,45 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
       }).pipe(Effect.provide(makeTestLayer())),
   );
 
-  it("supports allow_in_plan_mode on t3-code mcp_server_rules and tool_rules while preserving M1 wire JSON shape when unset/false", () => {
+  it("scopes allow_in_plan_mode per-tool on t3-code mcp_server_rules while denying mutating tools and preserving M1 wire JSON shape when unset/false", () => {
     const policy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
       runtimeMode: "full-access",
       interactionMode: "default",
       cwd: "/tmp/ws",
     });
 
-    // Default M2 policy exempts t3-code coordination tools in Plan Mode.
-    assert.deepStrictEqual(buildPikeExecutionPolicySpec(policy), {
-      preset: "full_access",
-      mcp_server_rules: {
-        "t3-code": { allow_in_plan_mode: true },
-      },
-    });
+    const built = buildPikeExecutionPolicySpec(policy);
+    const t3Rule = built.mcp_server_rules?.["t3-code"];
+    assert.isDefined(t3Rule);
+    // Must NOT set blanket allow_in_plan_mode on the t3-code server rule.
+    assert.isUndefined(t3Rule?.allow_in_plan_mode);
+    // Read-only / inspection t3-code tools are explicitly allowed in Plan Mode.
+    for (const safeTool of [
+      "orchestrator_capabilities",
+      "task_status",
+      "tool_search",
+      "t3_thread_read",
+      "t3_project_list",
+      "t3_project_read",
+      "t3_worktree_status",
+      "t3_worktree_list",
+      "t3_environment_links",
+    ]) {
+      assert.deepStrictEqual(t3Rule?.tool_rules?.[safeTool], { allow_in_plan_mode: true });
+    }
+    // Mutating t3-code tools must NOT be exempted in Plan Mode.
+    for (const mutatingTool of [
+      "delegate_task",
+      "create_threads",
+      "t3_thread_send",
+      "t3_project_create",
+      "t3_project_delete",
+      "pull_request_merge",
+      "t3_mcp_server_update",
+      "schedule_task",
+    ]) {
+      assert.isUndefined(t3Rule?.tool_rules?.[mutatingTool]);
+    }
 
     // When allowPlanModeExemptions is false, preserve exact M1 wire JSON shape.
     assert.deepStrictEqual(

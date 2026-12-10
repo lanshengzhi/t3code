@@ -14,8 +14,9 @@ import * as Semaphore from "effect/Semaphore";
 
 import {
   PIKE_HOST_PROTOCOL_VERSION,
+  decodeForkSessionResult,
   decodePikeDaemonPingData,
-  decodePikeForkSessionData,
+  encodeForkSessionParams,
   type PikeDaemonPingDataWire,
 } from "./hostProtocolSchema.ts";
 import {
@@ -485,16 +486,10 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
     }),
     forkSession: Effect.fn("PikeDaemonSupervisor.forkSession")(function* (forkInput) {
       const endpoint = yield* ensureRunning();
-      const params: Record<string, unknown> = {};
-      if (forkInput.sourceLocator !== undefined) params.source_locator = forkInput.sourceLocator;
-      if (forkInput.sourceKey !== undefined) params.source_key = forkInput.sourceKey;
-      if (forkInput.upToTurnId !== undefined) params.up_to_turn_id = forkInput.upToTurnId;
-      if (forkInput.upToEntryId !== undefined) params.up_to_entry_id = forkInput.upToEntryId;
-      if (forkInput.targetCwd !== undefined) params.target_cwd = forkInput.targetCwd;
       const frame = yield* sendControlRpc({
         socketPath: endpoint.socketPath,
         command: "daemon_fork_session",
-        params,
+        params: encodeForkSessionParams(forkInput),
         timeoutMs: DEFAULT_RPC_TIMEOUT_MS,
       });
       if (frame["success"] !== true) {
@@ -507,8 +502,8 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
           detail: message,
         });
       }
-      const data = yield* Effect.try({
-        try: () => decodePikeForkSessionData(frame["data"]),
+      return yield* Effect.try({
+        try: () => decodeForkSessionResult(frame["data"]),
         catch: (cause) =>
           new PikeDaemonSupervisorError({
             operation: "daemon_fork_session",
@@ -516,11 +511,6 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
             cause,
           }),
       });
-      return {
-        sessionId: data.session_id,
-        sessionLocator: data.session_locator,
-        activeCursor: data.active_cursor,
-      };
     }),
   } satisfies PikeDaemonSupervisor;
 });

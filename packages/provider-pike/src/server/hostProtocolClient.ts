@@ -12,9 +12,9 @@ import * as Stream from "effect/Stream";
 
 import {
   PIKE_HOST_PROTOCOL_VERSION,
+  decodeForkSessionResult,
   decodePikeCompactSessionData,
   decodePikeDaemonAttachData,
-  decodePikeForkSessionData,
   decodePikeGetSnapshotData,
   decodePikeHasTurnData,
   decodePikeInboundFrame,
@@ -27,6 +27,7 @@ import {
   decodePikeSubmitPromptData,
   decodePikeSwitchBranchData,
   decodePikeSwitchModelData,
+  encodeForkSessionParams,
   type PikeCompactSessionDataWire,
   type PikeContextHandoffMessageWire,
   type PikeExecutionPolicySpecWire,
@@ -829,22 +830,12 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
       return { activeCursor: data.active_cursor };
     }),
     forkSession: Effect.fn("PikeHostProtocol.forkSession")(function* (input) {
-      const params: Record<string, unknown> = {};
-      if (input?.sourceLocator !== undefined) params.source_locator = input.sourceLocator;
-      if (input?.sourceKey !== undefined) params.source_key = input.sourceKey;
-      if (input?.upToTurnId !== undefined) params.up_to_turn_id = input.upToTurnId;
-      if (input?.upToEntryId !== undefined) params.up_to_entry_id = input.upToEntryId;
-      if (input?.targetCwd !== undefined) params.target_cwd = input.targetCwd;
+      const params = encodeForkSessionParams(input);
       const raw = yield* sendRequest(
         "fork_session",
         Object.keys(params).length > 0 ? params : undefined,
       );
-      const data = yield* decodeData("fork_session", decodePikeForkSessionData, raw);
-      return {
-        sessionId: data.session_id,
-        sessionLocator: data.session_locator,
-        activeCursor: data.active_cursor,
-      };
+      return yield* decodeData("fork_session", decodeForkSessionResult, raw);
     }),
     injectHistory: Effect.fn("PikeHostProtocol.injectHistory")(function* (input) {
       const params: Record<string, unknown> = {

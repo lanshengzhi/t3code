@@ -22,6 +22,55 @@ import {
 
 export const PIKE_T3_MCP_SERVER_NAME = "t3-code";
 
+/**
+ * Plan-Mode-safe read-only / inspection tools exposed by the built-in `t3-code` MCP server.
+ * Mutating `t3-code` tools (e.g. `delegate_task`, `create_threads`, `t3_thread_send`,
+ * `t3_project_create`, `pull_request_merge`, `t3_mcp_server_update`) are intentionally omitted
+ * so Pike denies them while Plan Mode is active.
+ */
+export const PIKE_T3_PLAN_MODE_ALLOWED_TOOLS: ReadonlyArray<string> = [
+  "ci_logs",
+  "device_list",
+  "device_screenshot",
+  "html_preview",
+  "list_issues",
+  "list_scheduled_tasks",
+  "list_thread_issues",
+  "list_thread_pull_requests",
+  "orchestrator_capabilities",
+  "preview_snapshot",
+  "preview_status",
+  "preview_wait_for",
+  "pull_request_list",
+  "pull_request_read",
+  "read_issue",
+  "read_pull_request_guide",
+  "t3_background_wait",
+  "t3_environment_links",
+  "t3_environment_read",
+  "t3_mcp_servers_read",
+  "t3_preview_list",
+  "t3_project_list",
+  "t3_project_read",
+  "t3_theme_read",
+  "t3_thread_list",
+  "t3_thread_read",
+  "t3_thread_search",
+  "t3_thread_wait",
+  "t3_worktree_list",
+  "t3_worktree_status",
+  "task_status",
+  "tool_search",
+];
+
+function buildT3PlanModeToolRules(): Readonly<Record<string, PikeToolPolicyRuleWire>> {
+  const rules: Record<string, PikeToolPolicyRuleWire> = {};
+  for (const toolName of PIKE_T3_PLAN_MODE_ALLOWED_TOOLS) {
+    rules[toolName] = { allow_in_plan_mode: true };
+  }
+  return rules;
+}
+
 export function resolveProjectTrustOverride(
   policy: PikeProjectTrustPolicySetting,
 ): boolean | undefined {
@@ -89,20 +138,21 @@ export function buildPikeExecutionPolicySpec(
   }
 
   const allowPlanModeExemptions = options?.allowPlanModeExemptions !== false;
+  const planModeToolRules = allowPlanModeExemptions ? buildT3PlanModeToolRules() : undefined;
   const t3Rule: PikeMcpServerPolicyRuleWire | undefined =
     preset === "approval_required"
       ? {
           read_only: "allow",
-          ...(allowPlanModeExemptions ? { allow_in_plan_mode: true } : {}),
+          ...(planModeToolRules !== undefined ? { tool_rules: planModeToolRules } : {}),
         }
       : preset === "auto_accept_edits"
         ? {
             read_only: "allow",
             mutating: "allow",
-            ...(allowPlanModeExemptions ? { allow_in_plan_mode: true } : {}),
+            ...(planModeToolRules !== undefined ? { tool_rules: planModeToolRules } : {}),
           }
-        : allowPlanModeExemptions
-          ? { allow_in_plan_mode: true }
+        : planModeToolRules !== undefined
+          ? { tool_rules: planModeToolRules }
           : undefined;
   const mcpServerRules = t3Rule !== undefined ? { [PIKE_T3_MCP_SERVER_NAME]: t3Rule } : undefined;
 

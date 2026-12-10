@@ -26,6 +26,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -1377,6 +1378,32 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           cause,
         });
 
+      const isPlanModeToggleSlashCommand = (prompt: string): boolean =>
+        /^\/plan(?:\s+(?:on|off))?$/i.test(prompt.trim());
+
+      const syncPreTurnState = Effect.fn("PikeAdapterV2.syncPreTurnState")(function* (
+        input: Pick<
+          ProviderAdapter.ProviderAdapterV2TurnInput,
+          "threadId" | "providerThread" | "runId" | "runtimePolicy"
+        > & { readonly modelSelection?: ModelSelection },
+      ) {
+        if (pendingModelSwitch !== undefined && projector.state.activeTurn === null) {
+          yield* executeDeferredModelSwitch().pipe(
+            Effect.mapError((cause) => makeTurnStartError(input, cause)),
+          );
+        }
+        yield* syncExecutionPolicy(input.runtimePolicy).pipe(
+          Effect.andThen(syncPlanMode(input.runtimePolicy)),
+          Effect.andThen(syncMcpServers()),
+          Effect.andThen(
+            input.modelSelection !== undefined
+              ? applyLiveSelectionOptions(currentSelection, input.modelSelection, true)
+              : Effect.void,
+          ),
+          Effect.mapError((cause) => makeTurnStartError(input, cause)),
+        );
+      });
+
       return {
         instanceId: options.instanceId,
         driver: PIKE_PROVIDER,
@@ -1488,17 +1515,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           return true;
         }),
         startTurn: Effect.fn("PikeAdapterV2.startTurn")(function* (input) {
-          if (pendingModelSwitch !== undefined && projector.state.activeTurn === null) {
-            yield* executeDeferredModelSwitch().pipe(
-              Effect.mapError((cause) => makeTurnStartError(input, cause)),
-            );
-          }
-          yield* syncExecutionPolicy(input.runtimePolicy).pipe(
-            Effect.andThen(syncPlanMode(input.runtimePolicy)),
-            Effect.andThen(syncMcpServers()),
-            Effect.andThen(applyLiveSelectionOptions(currentSelection, input.modelSelection, true)),
-            Effect.mapError((cause) => makeTurnStartError(input, cause)),
-          );
+          yield* syncPreTurnState(input);
           const turnNow = yield* DateTime.now;
           const preStartEvents = projector.beginTurn({
             turnInput: input,
@@ -1514,20 +1531,21 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
               Effect.tapError(() => Effect.sync(() => projector.rollbackTurn(input.runId))),
               Effect.mapError((cause) => makeTurnStartError(input, cause)),
             );
+          if (
+            !result.queued &&
+            (result.turnId === undefined || result.turnId.trim().length === 0) &&
+            isPlanModeToggleSlashCommand(input.message.text)
+          ) {
+            const settleNow = yield* DateTime.now;
+            const settleEvents = projector.completeImmediateTurn(settleNow);
+            yield* emitEvents([...preStartEvents, ...settleEvents]);
+            return;
+          }
           const confirmEvents = projector.confirmTurnNativeId(result.turnId);
           yield* emitEvents([...preStartEvents, ...confirmEvents]);
         }),
         resumeTurn: Effect.fn("PikeAdapterV2.resumeTurn")(function* (input) {
-          if (pendingModelSwitch !== undefined && projector.state.activeTurn === null) {
-            yield* executeDeferredModelSwitch().pipe(
-              Effect.mapError((cause) => makeTurnStartError(input, cause)),
-            );
-          }
-          yield* syncExecutionPolicy(input.runtimePolicy).pipe(
-            Effect.andThen(syncPlanMode(input.runtimePolicy)),
-            Effect.andThen(syncMcpServers()),
-            Effect.mapError((cause) => makeTurnStartError(input, cause)),
-          );
+          yield* syncPreTurnState(input);
           const turnNow = yield* DateTime.now;
           const preStartEvents = projector.beginTurn({
             turnInput: input,
@@ -1542,17 +1560,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           yield* emitEvents([...preStartEvents, ...confirmEvents]);
         }),
         compactThread: Effect.fn("PikeAdapterV2.compactThread")(function* (input) {
-          if (pendingModelSwitch !== undefined && projector.state.activeTurn === null) {
-            yield* executeDeferredModelSwitch().pipe(
-              Effect.mapError((cause) => makeTurnStartError(input, cause)),
-            );
-          }
-          yield* syncExecutionPolicy(input.runtimePolicy).pipe(
-            Effect.andThen(syncPlanMode(input.runtimePolicy)),
-            Effect.andThen(syncMcpServers()),
-            Effect.andThen(applyLiveSelectionOptions(currentSelection, input.modelSelection, true)),
-            Effect.mapError((cause) => makeTurnStartError(input, cause)),
-          );
+          yield* syncPreTurnState(input);
           const turnNow = yield* DateTime.now;
           const preStartEvents = projector.beginTurn({
             turnInput: input,
@@ -1567,10 +1575,52 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             ? rawText.slice("/compact".length).trim()
             : rawText;
 
-          yield* client.compactSession(instructions.length > 0 ? { instructions } : undefined).pipe(
-            Effect.tapError(() => Effect.sync(() => projector.rollbackTurn(input.runId))),
-            Effect.mapError((cause) => makeTurnStartError(input, cause)),
+          const compactExit = yield* Effect.exit(
+            client.compactSession(instructions.length > 0 ? { instructions } : undefined),
           );
+
+          // Allow the event pump to drain any compaction_completed patch enqueued
+          // immediately before Pike's compact_session response frame.
+          for (let i = 0; i < 4 && projector.state.activeTurn?.runId === input.runId; i += 1) {
+            yield* Effect.yieldNow;
+          }
+
+          if (Exit.isFailure(compactExit)) {
+            if (projector.state.activeTurn?.runId !== input.runId) {
+              // Compaction already settled via compaction_completed(status: "failed");
+              // avoid double-settling the turn by throwing TurnStartError.
+              return;
+            }
+            projector.rollbackTurn(input.runId);
+            return yield* makeTurnStartError(input, Cause.squash(compactExit.cause));
+          }
+
+          if (projector.state.activeTurn?.runId === input.runId) {
+            // Legacy M1 binaries do not emit compaction_completed patches; synthesize one
+            // from the compact_session response payload so the turn settles cleanly.
+            const data = compactExit.value;
+            const settleNow = yield* DateTime.now;
+            const synthesizedStatus =
+              data.status ?? (data.compacted_record_count === 0 ? "noop" : "completed");
+            const settleEvents = projector.applyPatch(
+              {
+                kind: "compaction_completed",
+                status: synthesizedStatus,
+                trigger: data.trigger ?? "manual",
+                before_tokens: data.before_tokens ?? data.tokens_before ?? 0,
+                after_tokens: data.after_tokens ?? data.estimated_tokens_after ?? 0,
+                summary: data.summary ?? "",
+                compacted_record_count: data.compacted_record_count ?? 0,
+                kept_record_count: data.kept_record_count ?? 0,
+                ...(data.first_kept_record_id !== undefined
+                  ? { first_kept_record_id: data.first_kept_record_id }
+                  : {}),
+                ...(data.error !== undefined ? { error: data.error } : {}),
+              },
+              settleNow,
+            );
+            yield* emitEvents(settleEvents);
+          }
         }),
         steerTurn: Effect.fn("PikeAdapterV2.steerTurn")(function* (input) {
           if (input.modelSelection !== undefined) {
