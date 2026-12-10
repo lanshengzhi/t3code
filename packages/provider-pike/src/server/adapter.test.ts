@@ -6,6 +6,7 @@ import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  CheckpointId,
   MessageId,
   NodeId,
   ProjectId,
@@ -14,6 +15,7 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
+  TurnItemId,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
@@ -70,7 +72,7 @@ function loadVerbatimPikeReplayTranscript(
     const raw = NodeFS.readFileSync(
       NodeURL.fileURLToPath(new URL(`./__fixtures__/${fixtureName}`, import.meta.url)),
       "utf8",
-    );
+    ).replaceAll("<WORKSPACE>", workspace);
     const header = JSON.stringify({
       type: "transcript_start",
       provider: "pike",
@@ -2729,8 +2731,37 @@ describe("PikeAdapterV2", () => {
           session.providerSession.capabilities.planning.supportsStructuredQuestions,
           true,
         );
-        assert.strictEqual(session.providerSession.capabilities.threads.canForkThread, false);
-        assert.strictEqual(session.providerSession.capabilities.threads.canRollbackThread, false);
+        assert.strictEqual(session.providerSession.capabilities.threads.canForkThread, true);
+        assert.strictEqual(session.providerSession.capabilities.threads.canForkFromTurn, true);
+        assert.strictEqual(
+          session.providerSession.capabilities.threads.canForkWhileSourceRunning,
+          true,
+        );
+        assert.strictEqual(
+          session.providerSession.capabilities.threads.canForkFromSubagentThread,
+          false,
+        );
+        assert.strictEqual(session.providerSession.capabilities.threads.canRollbackThread, true);
+        assert.strictEqual(
+          session.providerSession.capabilities.threads.canReadThreadSnapshot,
+          true,
+        );
+        assert.strictEqual(
+          session.providerSession.capabilities.checkpointing.appCanCheckpointFilesystem,
+          true,
+        );
+        assert.strictEqual(
+          session.providerSession.capabilities.checkpointing.providerCanRollbackConversation,
+          true,
+        );
+        assert.strictEqual(
+          session.providerSession.capabilities.checkpointing.providerRollbackReturnsSnapshot,
+          true,
+        );
+        assert.strictEqual(
+          session.providerSession.capabilities.checkpointing.providerCanReadConversationSnapshot,
+          true,
+        );
 
         const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         yield* session.events.pipe(
@@ -3366,6 +3397,1214 @@ describe("PikeAdapterV2", () => {
             (ev) => ev.type === "runtime_request.updated" && ev.runtimeRequest.status === "expired",
           ),
         );
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  /**
+   * Removes diagnostic request+response pairs (e.g. `get_snapshot` or `daemon_ping`)
+   * from a verbatim Pike golden transcript when replaying live adapter commands.
+   */
+  function stripReplayTranscriptCommands(
+    transcript: ProviderReplayTranscript,
+    skipCommands: ReadonlySet<string>,
+  ): ProviderReplayTranscript {
+    const filtered: Array<(typeof transcript.entries)[number]> = [];
+    const entries = transcript.entries;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      if (entry.type === "expect_outbound") {
+        const cmd = String((entry.frame as Record<string, unknown>).command ?? "");
+        if (skipCommands.has(cmd)) {
+          const next = entries[i + 1];
+          if (
+            next !== undefined &&
+            next.type === "emit_inbound" &&
+            (next.frame as Record<string, unknown>).type === "response" &&
+            String((next.frame as Record<string, unknown>).command ?? "") === cmd
+          ) {
+            i += 1;
+          }
+          continue;
+        }
+      }
+      filtered.push(entry);
+    }
+    return { ...transcript, entries: filtered };
+  }
+
+  it.live(
+    "replays verbatim golden transcript 10: rollbackThread (provider_turn & thread_start), genesis reset, and restart durability",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-golden-10-" });
+        const socketPath = NodePath.join(tempDir, "daemon.sock");
+        const rawTranscript = yield* loadVerbatimPikeReplayTranscript(
+          "10_branch_rollback_and_restart_durability.jsonl",
+          "branch-rollback-and-restart",
+          tempDir,
+        );
+        const transcript = stripReplayTranscriptCommands(rawTranscript, new Set(["get_snapshot"]));
+
+        const restartSnapshotFrame = rawTranscript.entries.find(
+          (
+            entry,
+          ): entry is Extract<(typeof rawTranscript.entries)[number], { type: "emit_inbound" }> =>
+            entry.type === "emit_inbound" &&
+            (entry.frame as Record<string, unknown>).event === "snapshot" &&
+            Array.isArray(
+              ((entry.frame as Record<string, unknown>).snapshot as Record<string, unknown>)
+                .records,
+            ) &&
+            (
+              ((entry.frame as Record<string, unknown>).snapshot as Record<string, unknown>)
+                .records as ReadonlyArray<unknown>
+            ).length > 0,
+        );
+        assert.isDefined(restartSnapshotFrame);
+        const fullRestartSnapshot = (
+          restartSnapshotFrame!.frame as { readonly snapshot: Record<string, unknown> }
+        ).snapshot;
+        let currentHistoryCursor: "turn_1" | "null" = "turn_1";
+
+        const replay = yield* startGoldenReplayUnixServer({
+          socketPath,
+          transcript,
+          onCommand: (cmd, req, socket) => {
+            if (cmd === "get_history") {
+              const snapshot =
+                currentHistoryCursor === "turn_1"
+                  ? {
+                      ...fullRestartSnapshot,
+                      revision: 28,
+                      active_cursor: "rec_3",
+                      has_committed_genesis: true,
+                      retained_turn_ids: ["turn_1"],
+                      lineage: ["rec_1", "rec_2", "rec_3"],
+                    }
+                  : {
+                      ...fullRestartSnapshot,
+                      revision: 31,
+                      active_cursor: "",
+                      has_committed_genesis: false,
+                      retained_turn_ids: [],
+                      lineage: [],
+                    };
+              socket.write(
+                JSON.stringify({
+                  id: req.id,
+                  type: "response",
+                  command: "get_history",
+                  success: true,
+                  data: {
+                    revision: snapshot.revision,
+                    history_projection: "full",
+                    snapshot,
+                  },
+                }) + "\n",
+              );
+              return true;
+            }
+            return false;
+          },
+        });
+
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "mock/mock-golden",
+        };
+        const appThread = makeAppThread(tempDir, selection);
+        const adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: process.env,
+        });
+
+        const session = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+
+        const providerThread = yield* session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+
+        // Turn 1 -> commits genesis + turn_1
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 1,
+            prompt: "turn 1",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        const turn1Events = yield* collectUntilTerminal(eventQueue);
+        const turn1Updated = turn1Events
+          .filter((e) => e.type === "provider_turn.updated")
+          .map((e) => (e.type === "provider_turn.updated" ? e.providerTurn : undefined))
+          .filter((t) => t !== undefined)
+          .at(-1);
+        assert.isDefined(turn1Updated);
+        assert.strictEqual(turn1Updated!.nativeTurnRef?.nativeId, "turn_1");
+
+        // Turn 2 -> spawns background job bg_1
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 2,
+            prompt: "turn 2",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        yield* collectUntilTerminal(eventQueue);
+
+        // Set session name & plan mode on future branch
+        yield* session.applyThreadTitle!({ providerThread, title: "Future Branch" });
+        yield* session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "plan", cwd: tempDir },
+        });
+
+        // Post-genesis codemode change is rejected before null rollback
+        const preRollbackPlan = yield* adapter.planSelectionTransition!({
+          threadId: THREAD_ID,
+          current: selection,
+          target: {
+            ...selection,
+            options: [{ id: "codemode", value: "only" }],
+          },
+          sessionCapabilities: session.providerSession.capabilities,
+        });
+        assert.strictEqual(preRollbackPlan.type, "reject");
+
+        // 1) Rollback to provider_turn (turn_1)
+        currentHistoryCursor = "turn_1";
+        const turn1Snapshot = yield* session.rollbackThread({
+          providerThread,
+          target: {
+            type: "provider_turn",
+            checkpointId: CheckpointId.make("cp-1"),
+            appRunOrdinal: 1,
+            providerTurn: turn1Updated!,
+          },
+          providerThreadTurns: [turn1Updated!],
+        });
+        assert.strictEqual(
+          turn1Snapshot.providerThread.nativeConversationHeadRef?.nativeId,
+          "rec_3",
+        );
+        assert.deepStrictEqual(
+          turn1Snapshot.messages.map((m) => ({ role: m.role, text: m.text })),
+          [
+            { role: "user", text: "turn 1" },
+            { role: "assistant", text: "Turn 1 committed." },
+          ],
+        );
+
+        // 2) Rollback to thread_start (null pre-genesis)
+        currentHistoryCursor = "null";
+        const startSnapshot = yield* session.rollbackThread({
+          providerThread,
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("cp-0"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [turn1Updated!],
+        });
+        assert.strictEqual(startSnapshot.providerThread.nativeConversationHeadRef, null);
+        assert.strictEqual(startSnapshot.messages.length, 0);
+
+        // Genesis state is reset -> codemode change now plans restart_session instead of reject
+        const postNullRollbackPlan = yield* adapter.planSelectionTransition!({
+          threadId: THREAD_ID,
+          current: selection,
+          target: {
+            ...selection,
+            options: [{ id: "codemode", value: "only" }],
+          },
+          sessionCapabilities: session.providerSession.capabilities,
+        });
+        assert.strictEqual(postNullRollbackPlan.type, "restart_session");
+
+        const switchBranchCalls = replay.seenRequests.filter((r) => r.command === "switch_branch");
+        assert.strictEqual(switchBranchCalls.length, 2);
+        assert.deepStrictEqual(switchBranchCalls[0]?.params, {
+          turn_id: "turn_1",
+          stop_background_jobs: true,
+        });
+        assert.deepStrictEqual(switchBranchCalls[1]?.params, {
+          record_id: null,
+          stop_background_jobs: true,
+        });
+
+        // 3) Restart boundary in fixture 10 -> fresh genesis turn_3
+        const session2 = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: ProviderSessionId.make("provider-session-pike-restart"),
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+        const eventQueue2 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session2.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue2, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+        const providerThread2 = yield* session2.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+        yield* session2.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread: providerThread2,
+            runOrdinal: 3,
+            prompt: "fresh genesis after rollback",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        const turn3Events = yield* collectUntilTerminal(eventQueue2);
+        const turn3Terminal = turn3Events.find((e) => e.type === "turn.terminal");
+        assert.isDefined(turn3Terminal);
+        if (turn3Terminal?.type === "turn.terminal") {
+          assert.strictEqual(turn3Terminal.status, "completed");
+        }
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "replays verbatim golden transcript 11: idempotent injectHistory and concurrent mid-run forkThread via daemon_fork_session",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-golden-11-" });
+        const socketPath = NodePath.join(tempDir, "daemon.sock");
+        const worktreeDir = NodePath.join(tempDir, "worktree-fork");
+        const rawTranscript = yield* loadVerbatimPikeReplayTranscript(
+          "11_concurrent_fork_and_context_handoff.jsonl",
+          "concurrent-fork-and-handoff",
+          tempDir,
+        );
+
+        // Extract verbatim daemon_fork_session response from fixture 11 line 42
+        const daemonForkResponseEntry = rawTranscript.entries.find(
+          (
+            entry,
+          ): entry is Extract<(typeof rawTranscript.entries)[number], { type: "emit_inbound" }> =>
+            entry.type === "emit_inbound" &&
+            (entry.frame as Record<string, unknown>).command === "daemon_fork_session",
+        );
+        assert.isDefined(daemonForkResponseEntry);
+        const daemonForkResponseFrame = daemonForkResponseEntry!.frame as Record<string, unknown>;
+
+        // Strip daemon_ping, inline fork_session (we test daemon_fork_session concurrently via control RPC), and trailing daemon_fork_session
+        const transcript = stripReplayTranscriptCommands(
+          rawTranscript,
+          new Set(["daemon_ping", "fork_session", "daemon_fork_session"]),
+        );
+
+        const controlForkCalls: Array<Record<string, unknown>> = [];
+        const replay = yield* startGoldenReplayUnixServer({
+          socketPath,
+          transcript,
+          onCommand: (cmd, req, socket) => {
+            if (cmd === "daemon_fork_session") {
+              controlForkCalls.push(req);
+              socket.write(
+                JSON.stringify({
+                  ...daemonForkResponseFrame,
+                  id: req.id,
+                }) + "\n",
+              );
+              return true;
+            }
+            return false;
+          },
+        });
+
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "mock/mock-golden",
+        };
+        const appThread = makeAppThread(tempDir, selection);
+        const adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: process.env,
+        });
+
+        const session = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: selection,
+          runtimePolicy: {
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: tempDir,
+          },
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+
+        const providerThread = yield* session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: {
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: tempDir,
+          },
+        });
+
+        // 1) Idempotent injectHistory twice -> returns true and identical deterministic SHA-256 handoff_id
+        const historicalMessages = [
+          {
+            role: "user" as const,
+            text: "Earlier operator request",
+            threadId: THREAD_ID,
+            runId: null,
+            itemId: TurnItemId.make("hist-item-1"),
+            providerThreadId: providerThread.id,
+            status: "completed",
+            kind: "user_message",
+          },
+          {
+            role: "assistant" as const,
+            text: "Earlier assistant conclusion",
+            threadId: THREAD_ID,
+            runId: null,
+            itemId: TurnItemId.make("hist-item-2"),
+            providerThreadId: providerThread.id,
+            status: "completed",
+            kind: "assistant_message",
+          },
+        ];
+        const injected1 = yield* session.injectHistory!({
+          providerThread,
+          context: "Prior session summary handed off to Pike.",
+          messages: historicalMessages,
+        });
+        const injected2 = yield* session.injectHistory!({
+          providerThread,
+          context: "Prior session summary handed off to Pike.",
+          messages: historicalMessages,
+        });
+        assert.strictEqual(injected1, true);
+        assert.strictEqual(injected2, true);
+
+        const injectCalls = replay.seenRequests.filter((r) => r.command === "inject_history");
+        assert.strictEqual(injectCalls.length, 2);
+        const handoffId1 = (injectCalls[0]?.params as Record<string, unknown> | undefined)
+          ?.handoff_id;
+        const handoffId2 = (injectCalls[1]?.params as Record<string, unknown> | undefined)
+          ?.handoff_id;
+        assert.isString(handoffId1);
+        assert.strictEqual(handoffId1, handoffId2);
+
+        // 2) Turn 1 commits after handoff
+        yield* session.startTurn({
+          ...makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 1,
+            prompt: "Continue after handoff",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+          runtimePolicy: {
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: tempDir,
+          },
+        });
+        const turn1Events = yield* collectUntilTerminal(eventQueue);
+        const turn1 = turn1Events
+          .filter((e) => e.type === "provider_turn.updated")
+          .map((e) => (e.type === "provider_turn.updated" ? e.providerTurn : undefined))
+          .filter((t) => t !== undefined)
+          .at(-1);
+        assert.isDefined(turn1);
+        assert.strictEqual(turn1!.nativeTurnRef?.nativeId, "turn_1");
+
+        // 3) Turn 2 starts and pauses on tool_approval -> fork concurrently while Turn 2 is active!
+        yield* session.startTurn({
+          ...makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 2,
+            prompt: "Run bash requiring approval",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+          runtimePolicy: {
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: tempDir,
+          },
+        });
+
+        const forkedThreadId = ThreadId.make("thread-pike-forked-1");
+        let forkedThread: OrchestrationV2ProviderThread | undefined;
+        const turn2Events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        for (;;) {
+          const ev = yield* Queue.take(eventQueue);
+          turn2Events.push(ev);
+          if (ev.type === "runtime_request.updated" && ev.runtimeRequest.status === "pending") {
+            // Concurrent mid-run fork via daemon_fork_session control RPC while Turn 2 is paused!
+            forkedThread = yield* session.forkThread({
+              sourceProviderThread: providerThread,
+              sourceProviderTurns: [turn1!],
+              providerTurnId: turn1!.id,
+              targetThreadId: forkedThreadId,
+              runtimePolicy: {
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                cwd: worktreeDir,
+              },
+            });
+            // Now approve Turn 2 and verify it completes uninterrupted
+            yield* session.respondToRuntimeRequest({
+              requestId: ev.runtimeRequest.id,
+              decision: "accept",
+            });
+          }
+          if (ev.type === "turn.terminal") break;
+        }
+
+        assert.isDefined(forkedThread);
+        assert.strictEqual(forkedThread!.appThreadId, forkedThreadId);
+        assert.strictEqual(forkedThread!.providerSessionId, null);
+        assert.strictEqual(
+          forkedThread!.nativeThreadRef?.nativeId,
+          `${tempDir}/sessions/session_2.jsonl`,
+        );
+        assert.strictEqual(forkedThread!.nativeConversationHeadRef?.nativeId, "rec_4");
+        assert.deepStrictEqual(forkedThread!.forkedFrom, {
+          providerThreadId: providerThread.id,
+          providerTurnId: turn1!.id,
+        });
+
+        assert.strictEqual(controlForkCalls.length, 1);
+        assert.deepStrictEqual(controlForkCalls[0]?.params, {
+          source_key: `t3:${PIKE_INSTANCE_ID}:${THREAD_ID}`,
+          up_to_turn_id: "turn_1",
+          target_cwd: worktreeDir,
+        });
+
+        const turn2Terminal = turn2Events.find((e) => e.type === "turn.terminal");
+        assert.isDefined(turn2Terminal);
+        if (turn2Terminal?.type === "turn.terminal") {
+          assert.strictEqual(turn2Terminal.status, "completed");
+        }
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "replays verbatim golden transcript 12: metadata_only attach, noop & real compactThread, /compact slash, and on-demand readThreadSnapshot",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-golden-12-" });
+        const socketPath = NodePath.join(tempDir, "daemon.sock");
+        const rawTranscript = yield* loadVerbatimPikeReplayTranscript(
+          "12_compaction_and_full_history_hydration.jsonl",
+          "compaction-and-full-history",
+          tempDir,
+        );
+        const transcript = stripReplayTranscriptCommands(rawTranscript, new Set(["get_snapshot"]));
+
+        const replay = yield* startGoldenReplayUnixServer({ socketPath, transcript });
+
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "mock/mock-golden",
+        };
+        const appThread = makeAppThread(tempDir, selection);
+        const adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: process.env,
+        });
+
+        const session = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+
+        // Verify routine daemon_attach stayed on metadata_only
+        const attachCall = replay.seenRequests.find((r) => r.command === "daemon_attach");
+        assert.strictEqual(
+          (attachCall?.params as Record<string, unknown> | undefined)?.history_projection,
+          "metadata_only",
+        );
+
+        const providerThread = yield* session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+
+        // 1) Bare /compact on empty branch -> noop compaction settles cleanly without error
+        yield* session.compactThread!(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 1,
+            prompt: "/compact",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        const noopEvents = yield* collectUntilTerminal(eventQueue);
+        const noopCompaction = noopEvents
+          .filter((e) => e.type === "turn_item.updated" && e.turnItem.type === "compaction")
+          .map((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction"
+              ? e.turnItem
+              : undefined,
+          )
+          .filter((item) => item !== undefined)
+          .at(-1);
+        assert.isDefined(noopCompaction);
+        assert.strictEqual(noopCompaction!.status, "completed");
+        assert.strictEqual(noopCompaction!.beforeTokenCount, 0);
+        assert.strictEqual(noopCompaction!.afterTokenCount, 0);
+        const noopTerminal = noopEvents.find((e) => e.type === "turn.terminal");
+        assert.isDefined(noopTerminal);
+        if (noopTerminal?.type === "turn.terminal") {
+          assert.strictEqual(noopTerminal.status, "completed");
+          assert.strictEqual(noopTerminal.failure, null);
+        }
+
+        // 2) Turn 1 & Turn 2
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 2,
+            prompt: "x".repeat(200),
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        yield* collectUntilTerminal(eventQueue);
+
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 3,
+            prompt: "y".repeat(200),
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        yield* collectUntilTerminal(eventQueue);
+
+        // 3) compactThread with custom instructions -> projects completed compaction TurnItem
+        yield* session.compactThread!(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 4,
+            prompt: "/compact preserve endpoints",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        const compactEvents = yield* collectUntilTerminal(eventQueue);
+        const compactItem = compactEvents
+          .filter((e) => e.type === "turn_item.updated" && e.turnItem.type === "compaction")
+          .map((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction"
+              ? e.turnItem
+              : undefined,
+          )
+          .filter((item) => item !== undefined)
+          .at(-1);
+        assert.isDefined(compactItem);
+        assert.strictEqual(compactItem!.status, "completed");
+        assert.strictEqual(compactItem!.summary, "GOLDEN-COMPACT-SUM-1");
+        assert.strictEqual(compactItem!.beforeTokenCount, 90);
+        assert.strictEqual(compactItem!.afterTokenCount, 138);
+
+        const compactCalls = replay.seenRequests.filter((r) => r.command === "compact_session");
+        assert.strictEqual(compactCalls.length, 2);
+        assert.strictEqual(compactCalls[0]?.params, undefined);
+        assert.deepStrictEqual(compactCalls[1]?.params, { instructions: "preserve endpoints" });
+
+        // 4) Turn 3 & /compact keep details via startTurn
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 5,
+            prompt: "z".repeat(200),
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        yield* collectUntilTerminal(eventQueue);
+
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 6,
+            prompt: "/compact keep details",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        const slashCompactEvents = yield* collectUntilTerminal(eventQueue);
+        const slashCompactItem = slashCompactEvents
+          .filter((e) => e.type === "turn_item.updated" && e.turnItem.type === "compaction")
+          .map((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction"
+              ? e.turnItem
+              : undefined,
+          )
+          .filter((item) => item !== undefined)
+          .at(-1);
+        assert.isDefined(slashCompactItem);
+        assert.strictEqual(slashCompactItem!.status, "completed");
+        assert.strictEqual(slashCompactItem!.summary, "GOLDEN-SLASH-SUM-2");
+        assert.strictEqual(slashCompactItem!.beforeTokenCount, 90);
+        assert.strictEqual(slashCompactItem!.afterTokenCount, 137);
+
+        // 5) On-demand readThreadSnapshot invokes get_history and hydrates full active branch
+        const fullSnapshot = yield* session.readThreadSnapshot({ providerThread });
+        assert.strictEqual(
+          fullSnapshot.providerThread.nativeConversationHeadRef?.nativeId,
+          "rec_9",
+        );
+        const userMsgs = fullSnapshot.messages.filter((m) => m.role === "user");
+        const assistantMsgs = fullSnapshot.messages.filter((m) => m.role === "assistant");
+        const systemMsgs = fullSnapshot.messages.filter((m) => m.role === "system");
+        assert.strictEqual(userMsgs.length, 3);
+        assert.strictEqual(assistantMsgs.length, 3);
+        assert.deepStrictEqual(
+          systemMsgs.map((m) => m.text),
+          ["GOLDEN-COMPACT-SUM-1", "GOLDEN-SLASH-SUM-2"],
+        );
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "handles M1 lifecycle degradation (injectHistory -> false, rollback/fork typed errors), proactive/reactive mid-turn compaction, and readThreadSnapshot handoff/reasoning/pending_interactions",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-m2-lifecycle-edge-" });
+        const m1Socket = NodePath.join(tempDir, "m1.sock");
+        const m2Socket = NodePath.join(tempDir, "m2.sock");
+
+        const makeServer = (
+          socketPath: string,
+          capabilities: ReadonlyArray<string>,
+          onCommand?: (
+            cmd: string,
+            req: Record<string, unknown>,
+            socket: NodeNet.Socket,
+            nextRev: () => number,
+          ) => void,
+        ) =>
+          Effect.acquireRelease(
+            Effect.callback<NodeNet.Server>((resume) => {
+              const srv = NodeNet.createServer((socket) => {
+                let rev = 1;
+                const nextRev = () => {
+                  rev += 1;
+                  return rev;
+                };
+                let buf = "";
+                socket.on("data", (chunk) => {
+                  buf += chunk.toString("utf8");
+                  const parts = buf.split("\n");
+                  buf = parts.pop() ?? "";
+                  for (const line of parts) {
+                    if (!line.trim()) continue;
+                    const req = JSON.parse(line) as Record<string, unknown>;
+                    const cmd = String(req.command ?? "");
+                    const id = String(req.id ?? "");
+                    if (cmd === "daemon_attach") {
+                      socket.write(
+                        JSON.stringify({
+                          id,
+                          type: "response",
+                          command: "daemon_attach",
+                          success: true,
+                          data: {
+                            key: "k",
+                            session_id: "sid_edge",
+                            session_locator: `${tempDir}/edge.jsonl`,
+                            cwd: tempDir,
+                            model: "mock-golden",
+                            reused: false,
+                            pike_version: "0.1.0",
+                            protocol_version: 1,
+                            capabilities,
+                            history_projection: "metadata_only",
+                          },
+                        }) + "\n",
+                      );
+                      socket.write(
+                        JSON.stringify({
+                          type: "event",
+                          event: "snapshot",
+                          revision: rev,
+                          history_projection: "metadata_only",
+                          snapshot: {
+                            revision: rev,
+                            session_id: "sid_edge",
+                            session_timestamp: "2026-12-09T12:00:00Z",
+                            session_locator: `${tempDir}/edge.jsonl`,
+                            session_dir: tempDir,
+                            cwd: tempDir,
+                            session_name: "",
+                            provider: "mock",
+                            model: "mock-golden",
+                            thinking_level: "off",
+                            cache_retention: "short",
+                            prompt_cache_scope: "prefix",
+                            steering_mode: "one_at_a_time",
+                            follow_up_mode: "one_at_a_time",
+                            auto_compaction_enabled: true,
+                            auto_retry_enabled: true,
+                            persisted: true,
+                            status: "idle",
+                            active_cursor: "",
+                            record_count: 0,
+                            retained_turn_ids: [],
+                            unsupported_record_count: 0,
+                            has_deferred_prefix: false,
+                            has_committed_genesis: false,
+                            lineage: [],
+                            records: [],
+                            labels: [],
+                            prompt: "",
+                            active_turn_id: "",
+                            last_turn_id: "",
+                            last_prompt_dropped: false,
+                            streaming_text: "",
+                            streaming_reasoning: "",
+                            streaming_tool_calls: [],
+                            active_tools: [],
+                            active_background_jobs: [],
+                            execution_policy: { preset: "full_access" },
+                            pending_interactions: [],
+                            recovery: { phase: "idle" },
+                            queued_prompts: [],
+                            prompt_runs: 0,
+                            interrupt_requested: false,
+                            last_outcome: "completed",
+                            resources: {
+                              config_dir: `${tempDir}/config`,
+                              project_trusted: true,
+                              project_trust_state: "trusted",
+                              has_trust_requiring_resources: false,
+                              detected_local_resources: [],
+                              enable_skill_commands: true,
+                              reload_generation: 0,
+                              skills: [],
+                              prompt_templates: [],
+                              diagnostics: [],
+                            },
+                            mcp_servers: [],
+                            turn_settled: true,
+                            quiescent: true,
+                          },
+                        }) + "\n",
+                      );
+                    } else if (cmd === "daemon_close_session") {
+                      socket.write(
+                        JSON.stringify({
+                          id,
+                          type: "response",
+                          command: "daemon_close_session",
+                          success: true,
+                          data: { key: "k" },
+                        }) + "\n",
+                      );
+                    } else {
+                      onCommand?.(cmd, req, socket, nextRev);
+                    }
+                  }
+                });
+              });
+              srv.listen(socketPath, () => resume(Effect.succeed(srv)));
+            }),
+            (srv) =>
+              Effect.callback<void>((resume) => {
+                srv.close(() => resume(Effect.void));
+              }),
+          );
+
+        const m1Seen: Array<string> = [];
+        yield* makeServer(m1Socket, ["host_protocol_v1", "scoped_history_projection"], (cmd) => {
+          m1Seen.push(cmd);
+        });
+
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "mock/mock-golden",
+        };
+        const appThread = makeAppThread(tempDir, selection);
+
+        // 1) M1 degradation: injectHistory returns false, rollbackThread & forkThread fail with typed errors
+        const m1Adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: m1Socket }),
+          environment: process.env,
+        });
+        const m1Session = yield* m1Adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+        const m1Thread = yield* m1Session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+        const m1Injected = yield* m1Session.injectHistory!({
+          providerThread: m1Thread,
+          context: "Handoff summary",
+          messages: [],
+        });
+        assert.strictEqual(m1Injected, false);
+        assert.strictEqual(m1Seen.includes("inject_history"), false);
+
+        const m1RollbackExit = yield* Effect.exit(
+          m1Session.rollbackThread({
+            providerThread: m1Thread,
+            target: {
+              type: "thread_start",
+              checkpointId: CheckpointId.make("cp-m1"),
+              appRunOrdinal: 0,
+            },
+            providerThreadTurns: [],
+          }),
+        );
+        assert.isTrue(Exit.isFailure(m1RollbackExit));
+
+        const m1ForkExit = yield* Effect.exit(
+          m1Session.forkThread({
+            sourceProviderThread: m1Thread,
+            targetThreadId: ThreadId.make("thread-fork-m1"),
+          }),
+        );
+        assert.isTrue(Exit.isFailure(m1ForkExit));
+
+        // 2) M2 server: proactive & reactive compaction mid-turn + rich readThreadSnapshot
+        yield* makeServer(
+          m2Socket,
+          [
+            "host_protocol_v1",
+            "scoped_history_projection",
+            "branch_rollback",
+            "fork_session",
+            "context_handoff",
+          ],
+          (cmd, req, socket, nextRev) => {
+            const id = String(req.id ?? "");
+            if (cmd === "submit_prompt") {
+              socket.write(
+                JSON.stringify({
+                  id,
+                  type: "response",
+                  command: "submit_prompt",
+                  success: true,
+                  data: { queued: false, turn_id: "turn_auto" },
+                }) + "\n",
+              );
+              const emit = (patch: Record<string, unknown>) => {
+                socket.write(
+                  JSON.stringify({
+                    type: "event",
+                    event: "patch",
+                    revision: nextRev(),
+                    patch,
+                  }) + "\n",
+                );
+              };
+              emit({
+                kind: "prompt_admitted",
+                prompt: "Trigger proactive & reactive compaction",
+                synthetic: false,
+                turn_id: "turn_auto",
+              });
+              emit({
+                kind: "compaction_started",
+                reason: "threshold",
+                trigger: "proactive",
+                compaction_attempt: 1,
+              });
+              emit({
+                kind: "compaction_completed",
+                status: "completed",
+                trigger: "proactive",
+                before_tokens: 95000,
+                after_tokens: 18000,
+                summary: "Proactive threshold summary",
+                compacted_record_count: 12,
+                kept_record_count: 2,
+              });
+              emit({
+                kind: "compaction_started",
+                reason: "overflow",
+                trigger: "reactive",
+                compaction_attempt: 1,
+              });
+              emit({
+                kind: "compaction_completed",
+                status: "completed",
+                trigger: "reactive",
+                before_tokens: 120000,
+                after_tokens: 22000,
+                summary: "Reactive overflow summary",
+                compacted_record_count: 4,
+                kept_record_count: 1,
+              });
+              emit({
+                kind: "assistant_text_delta",
+                text: "Continued seamlessly after compaction.",
+              });
+              emit({
+                kind: "run_finished",
+                outcome: "completed",
+                finish_reason: "stop",
+                turn_id: "turn_auto",
+                prompt_dropped: false,
+              });
+            } else if (cmd === "get_history") {
+              socket.write(
+                JSON.stringify({
+                  id,
+                  type: "response",
+                  command: "get_history",
+                  success: true,
+                  data: {
+                    revision: 10,
+                    history_projection: "full",
+                    snapshot: {
+                      revision: 10,
+                      session_id: "sid_edge",
+                      session_timestamp: "2026-12-09T12:00:00Z",
+                      session_locator: `${tempDir}/edge.jsonl`,
+                      session_dir: tempDir,
+                      cwd: tempDir,
+                      session_name: "",
+                      provider: "mock",
+                      model: "mock-golden",
+                      thinking_level: "medium",
+                      cache_retention: "short",
+                      prompt_cache_scope: "prefix",
+                      steering_mode: "one_at_a_time",
+                      follow_up_mode: "one_at_a_time",
+                      auto_compaction_enabled: true,
+                      auto_retry_enabled: true,
+                      plan_mode: false,
+                      persisted: true,
+                      status: "idle",
+                      active_cursor: "rec_3",
+                      record_count: 3,
+                      retained_turn_ids: ["turn_auto"],
+                      unsupported_record_count: 0,
+                      has_deferred_prefix: false,
+                      has_committed_genesis: true,
+                      lineage: ["rec_h", "rec_2", "rec_3"],
+                      records: [
+                        {
+                          type: "context_handoff",
+                          id: "rec_h",
+                          parent_id: null,
+                          handoff_id: "handoff-abc",
+                          context: "Cross-provider summary",
+                          messages: [
+                            { role: "user", text: "Prior Q" },
+                            { role: "assistant", text: "Prior A" },
+                          ],
+                          timestamp_ms: 1_700_000_001_000,
+                        },
+                        {
+                          type: "user",
+                          id: "rec_2",
+                          parent_id: "rec_h",
+                          turn_id: "turn_auto",
+                          text: "Native prompt",
+                          timestamp_ms: 1_700_000_002_000,
+                        },
+                        {
+                          type: "assistant",
+                          id: "rec_3",
+                          parent_id: "rec_2",
+                          turn_id: "turn_auto",
+                          reasoning: "Internal chain of thought",
+                          text: "Native answer",
+                          timestamp_ms: 1_700_000_003_000,
+                        },
+                      ],
+                      labels: [],
+                      prompt: "Native prompt",
+                      active_turn_id: "",
+                      last_turn_id: "turn_auto",
+                      last_prompt_dropped: false,
+                      streaming_text: "",
+                      streaming_reasoning: "",
+                      streaming_tool_calls: [],
+                      active_tools: [],
+                      active_background_jobs: [],
+                      execution_policy: { preset: "approval_required" },
+                      pending_interactions: [
+                        {
+                          interaction_id: "int_open_q",
+                          kind: "structured_question",
+                          payload: {
+                            questions: [
+                              {
+                                id: "q1",
+                                header: "Scope",
+                                question: "Which target?",
+                                options: [{ label: "A", description: "Option A" }],
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                      recovery: { phase: "idle" },
+                      queued_prompts: [],
+                      prompt_runs: 1,
+                      interrupt_requested: false,
+                      last_outcome: "completed",
+                      resources: {
+                        config_dir: `${tempDir}/config`,
+                        project_trusted: true,
+                        project_trust_state: "trusted",
+                        has_trust_requiring_resources: false,
+                        detected_local_resources: [],
+                        enable_skill_commands: true,
+                        reload_generation: 0,
+                        skills: [],
+                        prompt_templates: [],
+                        diagnostics: [],
+                      },
+                      mcp_servers: [],
+                      turn_settled: true,
+                      quiescent: true,
+                    },
+                  },
+                }) + "\n",
+              );
+            }
+          },
+        );
+
+        const m2Adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: m2Socket }),
+          environment: process.env,
+        });
+        const m2Session = yield* m2Adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: ProviderSessionId.make("provider-session-pike-m2-edge"),
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+        const m2Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* m2Session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(m2Events, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+        const m2Thread = yield* m2Session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
+        });
+
+        yield* m2Session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread: m2Thread,
+            runOrdinal: 1,
+            prompt: "Trigger proactive & reactive compaction",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+        const autoEvents = yield* collectUntilTerminal(m2Events);
+        const completedCompactions = autoEvents
+          .filter(
+            (e) =>
+              e.type === "turn_item.updated" &&
+              e.turnItem.type === "compaction" &&
+              e.turnItem.status === "completed",
+          )
+          .map((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction"
+              ? e.turnItem
+              : undefined,
+          )
+          .filter((item) => item !== undefined);
+        assert.strictEqual(completedCompactions.length, 2);
+        assert.strictEqual(completedCompactions[0]!.summary, "Proactive threshold summary");
+        assert.strictEqual(completedCompactions[0]!.beforeTokenCount, 95000);
+        assert.strictEqual(completedCompactions[0]!.afterTokenCount, 18000);
+        assert.strictEqual(completedCompactions[1]!.summary, "Reactive overflow summary");
+        assert.strictEqual(completedCompactions[1]!.beforeTokenCount, 120000);
+        assert.strictEqual(completedCompactions[1]!.afterTokenCount, 22000);
+        // Turn continued and emitted assistant message + single terminal event
+        const terminals = autoEvents.filter((e) => e.type === "turn.terminal");
+        assert.strictEqual(terminals.length, 1);
+
+        // 3) readThreadSnapshot distinguishes context_handoff from native turns, maps reasoningMessageIds & pending runtimeRequests
+        const hydrated = yield* m2Session.readThreadSnapshot({ providerThread: m2Thread });
+        assert.strictEqual(hydrated.messages.length, 4);
+        assert.strictEqual(hydrated.messages[0]!.role, "system");
+        assert.include(hydrated.messages[0]!.text, "Cross-provider summary");
+        assert.strictEqual(hydrated.messages[1]!.role, "user");
+        assert.strictEqual(hydrated.messages[1]!.text, "Native prompt");
+        assert.strictEqual(hydrated.messages[2]!.role, "assistant");
+        assert.strictEqual(hydrated.messages[2]!.text, "Internal chain of thought");
+        assert.strictEqual(hydrated.messages[3]!.role, "assistant");
+        assert.strictEqual(hydrated.messages[3]!.text, "Native answer");
+        assert.deepStrictEqual(hydrated.reasoningMessageIds, [hydrated.messages[2]!.id]);
+        assert.strictEqual(hydrated.runtimeRequests.length, 1);
+        assert.strictEqual(hydrated.runtimeRequests[0]!.kind, "user_input");
+        assert.strictEqual(hydrated.runtimeRequests[0]!.status, "pending");
+        assert.strictEqual(hydrated.runtimeRequests[0]!.nativeRequestRef?.nativeId, "int_open_q");
       }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 });

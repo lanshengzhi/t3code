@@ -54,7 +54,7 @@ const createPikeInstance = (
 
 describe("PikeDriver", () => {
   it.live(
-    "probes ready catalog offline-first from verbatim fixture 05 with honest M1 capabilities",
+    "probes ready catalog offline-first from verbatim fixture 05 with honest M2 capabilities",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -95,7 +95,7 @@ describe("PikeDriver", () => {
           "auto-accept-edits",
           "full-access",
         ]);
-        assert.strictEqual(snapshot.supportsConversationRollback, false);
+        assert.strictEqual(snapshot.supportsConversationRollback, true);
         assert.strictEqual(snapshot.supportsTextGeneration, false);
         assert.deepStrictEqual(
           snapshot.models.map((m) => ({ slug: m.slug, isDefault: m.isDefault })),
@@ -114,7 +114,7 @@ describe("PikeDriver", () => {
           },
         ]);
 
-        // Honest M1 adapter metadata & capabilities
+        // Honest M2 adapter metadata & capabilities
         assert.strictEqual(instance.orchestrationAdapter.checksVersionAtHandshake, true);
         const capabilities = yield* instance.orchestrationAdapter.getCapabilities();
         assert.strictEqual(capabilities.runtimePolicy.enforcement, "native");
@@ -123,6 +123,8 @@ describe("PikeDriver", () => {
         assert.strictEqual(capabilities.turns.supportsNativeResume, true);
         assert.strictEqual(capabilities.turns.supportsActiveSteering, true);
         assert.strictEqual(capabilities.turns.activeSteeringInterruptsTools, false);
+        assert.strictEqual(capabilities.turns.activeSteeringAcceptsAttachments, true);
+        assert.strictEqual(capabilities.turns.activeSteeringDuringCompaction, true);
         assert.strictEqual(capabilities.identity.nativeTurnIds, "strong");
         assert.strictEqual(capabilities.subagents.supportsSubagents, false);
         assert.strictEqual(capabilities.streaming.streamsPlanText, true);
@@ -131,9 +133,16 @@ describe("PikeDriver", () => {
         assert.strictEqual(capabilities.planning.emitsProposedPlan, true);
         assert.strictEqual(capabilities.planning.planDeltasHaveItemIds, true);
         assert.strictEqual(capabilities.planning.supportsStructuredQuestions, true);
-        assert.strictEqual(capabilities.threads.canForkThread, false);
-        assert.strictEqual(capabilities.threads.canRollbackThread, false);
-        assert.strictEqual(capabilities.threads.canReadThreadSnapshot, false);
+        assert.strictEqual(capabilities.threads.canForkThread, true);
+        assert.strictEqual(capabilities.threads.canForkFromTurn, true);
+        assert.strictEqual(capabilities.threads.canForkWhileSourceRunning, true);
+        assert.strictEqual(capabilities.threads.canForkFromSubagentThread, false);
+        assert.strictEqual(capabilities.threads.canRollbackThread, true);
+        assert.strictEqual(capabilities.threads.canReadThreadSnapshot, true);
+        assert.strictEqual(capabilities.checkpointing.appCanCheckpointFilesystem, true);
+        assert.strictEqual(capabilities.checkpointing.providerCanRollbackConversation, true);
+        assert.strictEqual(capabilities.checkpointing.providerRollbackReturnsSnapshot, true);
+        assert.strictEqual(capabilities.checkpointing.providerCanReadConversationSnapshot, true);
 
         // M1 text generation fails cleanly with TextGenerationError
         const textGenExit = yield* Effect.exit(
@@ -149,6 +158,58 @@ describe("PikeDriver", () => {
           }),
         );
         assert.isTrue(Exit.isFailure(textGenExit));
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "gates supportsConversationRollback and M2 lifecycle capabilities off on M1-only binaries",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-m1-caps-" });
+        const fixture05 = JSON.parse(readFixture("05_probe_ready_catalog.json")) as {
+          capabilities: Array<string>;
+        };
+        const m1Probe = {
+          ...fixture05,
+          capabilities: fixture05.capabilities.filter(
+            (c) =>
+              ![
+                "plan_mode",
+                "structured_questions",
+                "branch_rollback",
+                "fork_session",
+                "context_handoff",
+              ].includes(c),
+          ),
+        };
+
+        const binaryPath = writeFakeCli({
+          directory: tempDir,
+          name: "pike",
+          source: `process.stdout.write(${JSON.stringify(JSON.stringify(m1Probe))});`,
+        });
+
+        const instance = yield* createPikeInstance({ binaryPath });
+        const initial = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(initial.supportsConversationRollback, false);
+        assert.strictEqual(initial.showInteractionModeToggle, false);
+
+        const refreshed = yield* instance.snapshot.refresh;
+        assert.strictEqual(refreshed.supportsConversationRollback, false);
+        assert.strictEqual(refreshed.showInteractionModeToggle, false);
+
+        const capabilities = yield* instance.orchestrationAdapter.getCapabilities();
+        assert.strictEqual(capabilities.threads.canRollbackThread, false);
+        assert.strictEqual(capabilities.threads.canForkThread, false);
+        assert.strictEqual(capabilities.threads.canForkFromTurn, false);
+        assert.strictEqual(capabilities.threads.canForkWhileSourceRunning, false);
+        assert.strictEqual(capabilities.threads.canForkFromSubagentThread, false);
+        assert.strictEqual(capabilities.threads.canReadThreadSnapshot, false);
+        assert.strictEqual(capabilities.checkpointing.appCanCheckpointFilesystem, false);
+        assert.strictEqual(capabilities.checkpointing.providerCanRollbackConversation, false);
+        assert.strictEqual(capabilities.checkpointing.providerRollbackReturnsSnapshot, false);
+        assert.strictEqual(capabilities.checkpointing.providerCanReadConversationSnapshot, false);
       }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 

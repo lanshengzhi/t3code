@@ -2,6 +2,7 @@ import {
   NonNegativeInt,
   PlanId,
   PositiveInt,
+  RuntimeRequestId,
   TrimmedNonEmptyString,
   type MessageId,
   type NodeId,
@@ -20,10 +21,10 @@ import {
   type ProviderApprovalDecision,
   type ProviderApprovalOption,
   type ProviderApprovalPushHooks,
+  type ProviderDriverKind,
   type ProviderRequestKind,
   type ProviderSessionId,
   type RunId,
-  type RuntimeRequestId,
   type ThreadId,
   type ThreadTokenUsageSnapshot,
   type TurnItemId,
@@ -32,11 +33,12 @@ import {
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 
 import {
+  PikeConversationRecordWire,
   decodePikeStructuredQuestionResolution,
   type PikeContextOccupancyWire,
-  type PikeConversationRecordWire,
   type PikeReadModelPatchWire,
   type PikeReadModelSnapshotWire,
   type PikeReadResourcesWire,
@@ -45,6 +47,10 @@ import {
   type PikeTurnTelemetryWire,
 } from "./hostProtocolSchema.ts";
 import {
+  decodePikeMcpElicitationPayload,
+  decodePikeStructuredQuestionPayload,
+  decodePikeToolApprovalPayload,
+  describeToolApproval,
   formatUndecidedProjectTrustNotice,
   tryParseJsonObject,
   type PikeMcpElicitationPayloadWire,
@@ -249,6 +255,15 @@ interface PendingSteerEntry {
   readonly runId: RunId;
 }
 
+interface ActiveCompactionState {
+  readonly nativeItemId: string;
+  readonly itemId: TurnItemId;
+  readonly nodeId: NodeId;
+  readonly ordinal: number;
+  readonly startedAt: DateTime.Utc;
+  readonly trigger: "manual" | "proactive" | "reactive";
+}
+
 export interface ActivePikeTurnContext {
   readonly threadId: ThreadId;
   readonly runId: RunId;
@@ -262,6 +277,9 @@ export interface ActivePikeTurnContext {
   nativeTurnId: string | null;
   stepIndex: number;
   nextOrdinal: number;
+  compactionSeq: number;
+  isManualCompactionTurn: boolean;
+  activeCompaction: ActiveCompactionState | null;
   activeReasoning: {
     readonly nativeItemId: string;
     readonly itemId: TurnItemId;
@@ -940,6 +958,7 @@ export class PikeTurnProjector {
     >;
     readonly nativeTurnId: string | undefined;
     readonly now: DateTime.Utc;
+    readonly manualCompaction?: boolean;
   }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
     const resolvedNativeId =
       input.nativeTurnId && input.nativeTurnId.trim().length > 0 ? input.nativeTurnId.trim() : null;
@@ -976,6 +995,9 @@ export class PikeTurnProjector {
       nativeTurnId: resolvedNativeId,
       stepIndex: 0,
       nextOrdinal: 1,
+      compactionSeq: 0,
+      isManualCompactionTurn: input.manualCompaction === true,
+      activeCompaction: null,
       activeReasoning: null,
       activeAssistant: null,
       tools: new Map(),
@@ -1805,9 +1827,179 @@ export class PikeTurnProjector {
         ];
       }
 
+      case "compaction_started": {
+        const turn = this.state.activeTurn;
+        if (turn === null) return [];
+        const trigger =
+          patch.trigger ??
+          (patch.reason === "manual"
+            ? "manual"
+            : patch.reason === "overflow"
+              ? "reactive"
+              : "proactive");
+        if (trigger === "manual" && turn.nativeTurnId === null) {
+          turn.isManualCompactionTurn = true;
+        }
+        const compaction = this.ensureActiveCompaction(turn, trigger, now);
+        return [
+          this.makeNodeEvent(
+            turn,
+            compaction.nodeId,
+            "system",
+            "running",
+            compaction.nativeItemId,
+            compaction.startedAt,
+            null,
+          ),
+          {
+            type: "turn_item.updated",
+            driver: this.driver,
+            turnItem: {
+              id: compaction.itemId,
+              threadId: turn.threadId,
+              runId: turn.runId,
+              nodeId: compaction.nodeId,
+              providerThreadId: turn.providerThread.id,
+              providerTurnId: turn.providerTurn.id,
+              nativeItemRef: this.strongRef(compaction.nativeItemId),
+              parentItemId: null,
+              ordinal: compaction.ordinal,
+              status: "running",
+              title: "Compacting conversation",
+              startedAt: compaction.startedAt,
+              completedAt: null,
+              updatedAt: now,
+              type: "compaction",
+              driver: this.driver,
+            },
+          },
+        ];
+      }
+
+      case "compaction_completed": {
+        const turn = this.state.activeTurn;
+        if (turn === null) return [];
+        const compaction = this.ensureActiveCompaction(turn, patch.trigger, now);
+        turn.activeCompaction = null;
+
+        const itemStatus = patch.status === "failed" ? ("failed" as const) : ("completed" as const);
+        const title =
+          patch.status === "failed"
+            ? "Compaction failed"
+            : patch.status === "noop"
+              ? "Conversation already compact"
+              : "Compacted conversation";
+        const trimmedSummary = patch.summary.trim();
+        const beforeTokenCount = NonNegativeInt.make(nonNegativeInt(patch.before_tokens));
+        const afterTokenCount = NonNegativeInt.make(nonNegativeInt(patch.after_tokens));
+
+        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [
+          this.makeNodeEvent(
+            turn,
+            compaction.nodeId,
+            "system",
+            itemStatus,
+            compaction.nativeItemId,
+            compaction.startedAt,
+            now,
+          ),
+          {
+            type: "turn_item.updated",
+            driver: this.driver,
+            turnItem: {
+              id: compaction.itemId,
+              threadId: turn.threadId,
+              runId: turn.runId,
+              nodeId: compaction.nodeId,
+              providerThreadId: turn.providerThread.id,
+              providerTurnId: turn.providerTurn.id,
+              nativeItemRef: this.strongRef(compaction.nativeItemId),
+              parentItemId: null,
+              ordinal: compaction.ordinal,
+              status: itemStatus,
+              title,
+              startedAt: compaction.startedAt,
+              completedAt: now,
+              updatedAt: now,
+              type: "compaction",
+              driver: this.driver,
+              ...(trimmedSummary.length > 0 ? { summary: trimmedSummary } : {}),
+              beforeTokenCount,
+              afterTokenCount,
+            },
+          },
+        ];
+
+        if (turn.isManualCompactionTurn) {
+          this.state.activeTurn = null;
+          const terminalStatus =
+            patch.status === "failed" ? ("failed" as const) : ("completed" as const);
+          const finalTurn: OrchestrationV2ProviderTurn = {
+            ...turn.providerTurn,
+            status: terminalStatus,
+            completedAt: now,
+          };
+          events.push({
+            type: "provider_turn.updated",
+            driver: this.driver,
+            threadId: turn.threadId,
+            providerTurn: finalTurn,
+          });
+          if (this.state.providerThread !== null) {
+            const updatedThread: OrchestrationV2ProviderThread = {
+              ...this.state.providerThread,
+              status: "idle",
+              updatedAt: now,
+            };
+            this.state.providerThread = updatedThread;
+            events.push({
+              type: "provider_thread.updated",
+              driver: this.driver,
+              providerThread: updatedThread,
+              retainedNativeTurnIds: [...this.state.retainedTurnIds],
+            });
+          }
+          const runOrdinal = PositiveInt.make(Math.max(1, turn.runOrdinal));
+          if (terminalStatus === "failed") {
+            events.push({
+              type: "turn.terminal",
+              driver: this.driver,
+              providerThreadId: turn.providerThread.id,
+              providerTurnId: finalTurn.id,
+              runOrdinal,
+              failureItemOrdinal: PositiveInt.make(turn.nextOrdinal),
+              status: "failed",
+              failure: classifyPikeErrorCode(
+                "compaction_failed",
+                patch.error ?? "Context compaction failed.",
+              ),
+              threadDisposition: "reusable",
+            });
+          } else {
+            events.push({
+              type: "turn.terminal",
+              driver: this.driver,
+              providerThreadId: turn.providerThread.id,
+              providerTurnId: finalTurn.id,
+              runOrdinal,
+              status: "completed",
+              failure: null,
+              threadDisposition: "reusable",
+            });
+          }
+          this.hooks.onTurnSettled?.();
+        }
+
+        return events;
+      }
+
       case "branch_switched": {
         if (patch.plan_mode !== undefined) {
           this.state.planMode = patch.plan_mode;
+        }
+        if (patch.active_cursor.trim().length === 0 && patch.lineage.length === 0) {
+          this.state.hasCommittedGenesis = false;
+          this.state.retainedTurnIds.clear();
         }
         return [];
       }
@@ -1898,12 +2090,82 @@ export class PikeTurnProjector {
     return events;
   }
 
+  private ensureActiveCompaction(
+    turn: ActivePikeTurnContext,
+    trigger: "manual" | "proactive" | "reactive",
+    now: DateTime.Utc,
+  ): ActiveCompactionState {
+    if (turn.activeCompaction !== null) {
+      return turn.activeCompaction;
+    }
+    const seq = turn.compactionSeq;
+    turn.compactionSeq += 1;
+    const nativeItemId = `${turn.nativeTurnId ?? turn.providerTurn.id}:compaction:${seq}`;
+    const itemId = this.idAllocator.derive.turnItemFromProviderItem({
+      driver: this.driver,
+      nativeItemId,
+    });
+    const nodeId = this.idAllocator.derive.nodeFromProviderItem({
+      driver: this.driver,
+      nativeItemId,
+    });
+    const ordinal = turn.nextOrdinal;
+    turn.nextOrdinal += 1;
+    const compaction: ActiveCompactionState = {
+      nativeItemId,
+      itemId,
+      nodeId,
+      ordinal,
+      startedAt: now,
+      trigger,
+    };
+    turn.activeCompaction = compaction;
+    return compaction;
+  }
+
   private settleOpenItems(
     turn: ActivePikeTurnContext,
     itemStatus: "completed" | "interrupted" | "failed" | "cancelled",
     now: DateTime.Utc,
   ): Array<ProviderAdapter.ProviderAdapterV2Event> {
     const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    if (turn.activeCompaction !== null) {
+      const compaction = turn.activeCompaction;
+      turn.activeCompaction = null;
+      events.push(
+        this.makeNodeEvent(
+          turn,
+          compaction.nodeId,
+          "system",
+          itemStatus,
+          compaction.nativeItemId,
+          compaction.startedAt,
+          now,
+        ),
+        {
+          type: "turn_item.updated",
+          driver: this.driver,
+          turnItem: {
+            id: compaction.itemId,
+            threadId: turn.threadId,
+            runId: turn.runId,
+            nodeId: compaction.nodeId,
+            providerThreadId: turn.providerThread.id,
+            providerTurnId: turn.providerTurn.id,
+            nativeItemRef: this.strongRef(compaction.nativeItemId),
+            parentItemId: null,
+            ordinal: compaction.ordinal,
+            status: itemStatus,
+            title: itemStatus === "completed" ? "Compacted conversation" : "Compaction failed",
+            startedAt: compaction.startedAt,
+            completedAt: now,
+            updatedAt: now,
+            type: "compaction",
+            driver: this.driver,
+          },
+        },
+      );
+    }
     if (turn.activeReasoning !== null) {
       events.push(
         this.makeNodeEvent(
@@ -2376,4 +2638,380 @@ export class PikeTurnProjector {
       },
     };
   }
+}
+
+const decodeConversationRecordOption = Schema.decodeUnknownOption(PikeConversationRecordWire);
+
+function parseRecordTimestamp(
+  record: PikeConversationRecordWire,
+  fallback: DateTime.Utc,
+): DateTime.Utc {
+  const ts = record.timestamp?.trim();
+  if (ts && ts.length > 0 && ts !== "<TIMESTAMP>") {
+    const parsed = DateTime.make(ts);
+    if (parsed._tag === "Some") {
+      return parsed.value;
+    }
+  }
+  if (
+    record.timestamp_ms !== undefined &&
+    Number.isFinite(record.timestamp_ms) &&
+    record.timestamp_ms > 0
+  ) {
+    return DateTime.makeUnsafe(Math.trunc(record.timestamp_ms));
+  }
+  return fallback;
+}
+
+function extractAssistantBlockText(
+  blocks: ReadonlyArray<unknown> | undefined,
+  types: ReadonlySet<string>,
+): string {
+  if (!blocks || blocks.length === 0) return "";
+  const parts: Array<string> = [];
+  for (const block of blocks) {
+    if (typeof block !== "object" || block === null) continue;
+    const obj = block as Record<string, unknown>;
+    const blockType = typeof obj["type"] === "string" ? obj["type"] : "";
+    if (!types.has(blockType)) continue;
+    const text =
+      typeof obj["text"] === "string"
+        ? obj["text"]
+        : typeof obj["thinking"] === "string"
+          ? obj["thinking"]
+          : "";
+    if (text.length > 0) parts.push(text);
+  }
+  return parts.join("\n");
+}
+
+function formatContextHandoffText(record: PikeConversationRecordWire): string {
+  const sections: Array<string> = [];
+  const context = record.context?.trim();
+  if (context && context.length > 0) {
+    sections.push(context);
+  }
+  const messages = record.messages ?? [];
+  if (messages.length > 0) {
+    const lines = messages
+      .map((msg) => {
+        const text = msg.text.trim();
+        return text.length > 0 ? `${msg.role}: ${text}` : "";
+      })
+      .filter((line) => line.length > 0);
+    if (lines.length > 0) {
+      sections.push(lines.join("\n"));
+    }
+  }
+  return sections.join("\n\n");
+}
+
+function mapSnapshotPendingInteractions(input: {
+  readonly snapshot: PikeReadModelSnapshotWire;
+  readonly providerSessionId: ProviderSessionId;
+  readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  readonly driver: ProviderDriverKind;
+  readonly existingRequestIdByInteractionId?: ReadonlyMap<string, string>;
+  readonly now: DateTime.Utc;
+}): ReadonlyArray<OrchestrationV2RuntimeRequest> {
+  const requests: Array<OrchestrationV2RuntimeRequest> = [];
+  for (let index = 0; index < input.snapshot.pending_interactions.length; index += 1) {
+    const raw = input.snapshot.pending_interactions[index];
+    if (typeof raw !== "object" || raw === null) continue;
+    const obj = raw as Record<string, unknown>;
+    const kind = typeof obj["kind"] === "string" ? obj["kind"] : "";
+    const interactionId =
+      typeof obj["interaction_id"] === "string" && obj["interaction_id"].trim().length > 0
+        ? obj["interaction_id"].trim()
+        : `pending-${index + 1}`;
+    const payload =
+      typeof obj["payload"] === "object" && obj["payload"] !== null
+        ? (obj["payload"] as Record<string, unknown>)
+        : {};
+    const existingId = input.existingRequestIdByInteractionId?.get(interactionId);
+    const requestId = RuntimeRequestId.make(existingId ?? `${input.driver}:req:${interactionId}`);
+
+    if (kind === "tool_approval") {
+      const parsed = decodePikeToolApprovalPayload(payload);
+      if (parsed._tag === "None") continue;
+      const described = describeToolApproval(parsed.value);
+      const nodeId = input.idAllocator.derive.approvalNode({ requestId });
+      requests.push({
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: {
+          driver: input.driver,
+          nativeId: interactionId,
+          strength: "strong",
+        },
+        kind: described.requestKind,
+        status: "pending",
+        responseCapability: {
+          type: "live",
+          providerSessionId: input.providerSessionId,
+          supportsFeedback: true,
+        },
+        createdAt: input.now,
+        resolvedAt: null,
+      });
+    } else if (kind === "mcp_elicitation") {
+      const parsed = decodePikeMcpElicitationPayload(payload);
+      if (parsed._tag === "None") continue;
+      const nodeId = input.idAllocator.derive.approvalNode({ requestId });
+      requests.push({
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: {
+          driver: input.driver,
+          nativeId: interactionId,
+          strength: "strong",
+        },
+        kind: "mcp-elicitation",
+        status: "pending",
+        responseCapability: {
+          type: "live",
+          providerSessionId: input.providerSessionId,
+        },
+        createdAt: input.now,
+        resolvedAt: null,
+      });
+    } else if (kind === "structured_question") {
+      const parsed = decodePikeStructuredQuestionPayload(payload);
+      if (parsed._tag === "None") continue;
+      const nodeId = input.idAllocator.derive.nodeFromProviderItem({
+        driver: input.driver,
+        nativeItemId: interactionId,
+      });
+      requests.push({
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: {
+          driver: input.driver,
+          nativeId: interactionId,
+          strength: "strong",
+        },
+        kind: "user_input",
+        status: "pending",
+        responseCapability: {
+          type: "live",
+          providerSessionId: input.providerSessionId,
+        },
+        createdAt: input.now,
+        resolvedAt: null,
+      });
+    }
+  }
+  return requests;
+}
+
+export function projectPikeThreadSnapshot(input: {
+  readonly snapshot: PikeReadModelSnapshotWire;
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly fallbackThreadId: ThreadId;
+  readonly providerSessionId: ProviderSessionId;
+  readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  readonly driver: ProviderDriverKind;
+  readonly existingRequestIdByInteractionId?: ReadonlyMap<string, string>;
+  readonly now: DateTime.Utc;
+}): ProviderAdapter.ProviderAdapterV2ThreadSnapshot {
+  const threadId = input.providerThread.appThreadId ?? input.fallbackThreadId;
+  const decodedRecords: Array<PikeConversationRecordWire> = [];
+  for (const raw of input.snapshot.records) {
+    const decoded = decodeConversationRecordOption(raw);
+    if (decoded._tag === "Some") {
+      decodedRecords.push(decoded.value);
+    }
+  }
+
+  let activeBranchRecords: ReadonlyArray<PikeConversationRecordWire>;
+  if (input.snapshot.lineage.length > 0) {
+    const byId = new Map<string, PikeConversationRecordWire>();
+    for (const rec of decodedRecords) {
+      if (rec.id && rec.id.trim().length > 0) {
+        byId.set(rec.id.trim(), rec);
+      }
+    }
+    activeBranchRecords = input.snapshot.lineage
+      .map((id) => byId.get(id.trim()))
+      .filter((rec): rec is PikeConversationRecordWire => rec !== undefined);
+  } else if (input.snapshot.active_cursor.trim().length === 0) {
+    activeBranchRecords = [];
+  } else {
+    activeBranchRecords = decodedRecords;
+  }
+
+  const messages: Array<OrchestrationV2ConversationMessage> = [];
+  const reasoningMessageIds: Array<MessageId> = [];
+  const handoffRecordIds: Array<string> = [];
+  const compactionRecordIds: Array<string> = [];
+
+  for (let index = 0; index < activeBranchRecords.length; index += 1) {
+    const record = activeBranchRecords[index]!;
+    const recordId = record.id?.trim() || `${record.type}:${index}`;
+    const createdAt = parseRecordTimestamp(record, input.now);
+
+    if (record.type === "user") {
+      const text = record.text ?? "";
+      if (text.trim().length === 0) continue;
+      const id = input.idAllocator.derive.messageFromProviderItem({
+        driver: input.driver,
+        nativeItemId: `${recordId}:user`,
+      });
+      messages.push({
+        id,
+        threadId,
+        runId: null,
+        nodeId: null,
+        role: "user",
+        text,
+        attachments: [],
+        streaming: false,
+        createdBy: "user",
+        creationSource: "provider",
+        createdAt,
+        updatedAt: createdAt,
+      });
+    } else if (record.type === "assistant") {
+      const reasoning =
+        record.reasoning?.trim() ||
+        extractAssistantBlockText(
+          record.blocks ?? record.content_blocks,
+          new Set(["thinking", "reasoning"]),
+        ).trim();
+      if (reasoning.length > 0) {
+        const reasoningId = input.idAllocator.derive.messageFromProviderItem({
+          driver: input.driver,
+          nativeItemId: `${recordId}:reasoning`,
+        });
+        reasoningMessageIds.push(reasoningId);
+        messages.push({
+          id: reasoningId,
+          threadId,
+          runId: null,
+          nodeId: null,
+          role: "assistant",
+          text: reasoning,
+          attachments: [],
+          streaming: false,
+          createdBy: "agent",
+          creationSource: "provider",
+          createdAt,
+          updatedAt: createdAt,
+        });
+      }
+
+      const text =
+        (record.text && record.text.trim().length > 0 ? record.text : "") ||
+        extractAssistantBlockText(record.blocks ?? record.content_blocks, new Set(["text"]));
+      if (text.trim().length > 0) {
+        const assistantId = input.idAllocator.derive.messageFromProviderItem({
+          driver: input.driver,
+          nativeItemId: `${recordId}:assistant`,
+        });
+        messages.push({
+          id: assistantId,
+          threadId,
+          runId: null,
+          nodeId: null,
+          role: "assistant",
+          text,
+          attachments: [],
+          streaming: false,
+          createdBy: "agent",
+          creationSource: "provider",
+          createdAt,
+          updatedAt: createdAt,
+        });
+      }
+    } else if (record.type === "context_handoff") {
+      handoffRecordIds.push(record.handoff_id?.trim() || recordId);
+      const handoffText = formatContextHandoffText(record);
+      if (handoffText.trim().length > 0) {
+        const handoffMsgId = input.idAllocator.derive.messageFromProviderItem({
+          driver: input.driver,
+          nativeItemId: `${recordId}:context_handoff`,
+        });
+        messages.push({
+          id: handoffMsgId,
+          threadId,
+          runId: null,
+          nodeId: null,
+          role: "system",
+          text: handoffText,
+          attachments: [],
+          streaming: false,
+          createdBy: "system",
+          creationSource: "provider",
+          createdAt,
+          updatedAt: createdAt,
+        });
+      }
+    } else if (record.type === "compaction" || record.type === "compaction_boundary") {
+      compactionRecordIds.push(recordId);
+      const summary = record.summary?.trim() ?? "";
+      if (summary.length > 0) {
+        const compactionMsgId = input.idAllocator.derive.messageFromProviderItem({
+          driver: input.driver,
+          nativeItemId: `${recordId}:compaction`,
+        });
+        messages.push({
+          id: compactionMsgId,
+          threadId,
+          runId: null,
+          nodeId: null,
+          role: "system",
+          text: summary,
+          attachments: [],
+          streaming: false,
+          createdBy: "system",
+          creationSource: "provider",
+          createdAt,
+          updatedAt: createdAt,
+        });
+      }
+    }
+  }
+
+  const runtimeRequests = mapSnapshotPendingInteractions({
+    snapshot: input.snapshot,
+    providerSessionId: input.providerSessionId,
+    idAllocator: input.idAllocator,
+    driver: input.driver,
+    ...(input.existingRequestIdByInteractionId !== undefined
+      ? { existingRequestIdByInteractionId: input.existingRequestIdByInteractionId }
+      : {}),
+    now: input.now,
+  });
+
+  const activeCursor = input.snapshot.active_cursor.trim();
+  const updatedProviderThread: OrchestrationV2ProviderThread = {
+    ...input.providerThread,
+    nativeConversationHeadRef:
+      activeCursor.length > 0
+        ? {
+            driver: input.driver,
+            nativeId: activeCursor,
+            strength: "strong",
+          }
+        : null,
+    updatedAt: input.now,
+  };
+
+  return {
+    providerThread: updatedProviderThread,
+    messages,
+    reasoningMessageIds,
+    runtimeRequests,
+    providerPayload: {
+      revision: input.snapshot.revision,
+      activeCursor,
+      hasCommittedGenesis: input.snapshot.has_committed_genesis,
+      planMode: input.snapshot.plan_mode ?? false,
+      handoffRecordIds,
+      compactionRecordIds,
+    },
+  };
 }

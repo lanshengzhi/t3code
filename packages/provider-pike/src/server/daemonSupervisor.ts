@@ -15,6 +15,7 @@ import * as Semaphore from "effect/Semaphore";
 import {
   PIKE_HOST_PROTOCOL_VERSION,
   decodePikeDaemonPingData,
+  decodePikeForkSessionData,
   type PikeDaemonPingDataWire,
 } from "./hostProtocolSchema.ts";
 import {
@@ -63,6 +64,20 @@ export interface PikeDaemonSupervisor {
     key: string,
     options?: { readonly force?: boolean },
   ) => Effect.Effect<void, PikeDaemonSupervisorError>;
+  readonly forkSession: (input: {
+    readonly sourceLocator?: string;
+    readonly sourceKey?: string;
+    readonly upToTurnId?: string;
+    readonly upToEntryId?: string;
+    readonly targetCwd?: string;
+  }) => Effect.Effect<
+    {
+      readonly sessionId: string;
+      readonly sessionLocator: string;
+      readonly activeCursor: string | null;
+    },
+    PikeDaemonSupervisorError
+  >;
 }
 
 interface ManagedDaemonState {
@@ -467,6 +482,45 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
           detail: `Failed to close Pike session '${key}'.`,
         });
       }
+    }),
+    forkSession: Effect.fn("PikeDaemonSupervisor.forkSession")(function* (forkInput) {
+      const endpoint = yield* ensureRunning();
+      const params: Record<string, unknown> = {};
+      if (forkInput.sourceLocator !== undefined) params.source_locator = forkInput.sourceLocator;
+      if (forkInput.sourceKey !== undefined) params.source_key = forkInput.sourceKey;
+      if (forkInput.upToTurnId !== undefined) params.up_to_turn_id = forkInput.upToTurnId;
+      if (forkInput.upToEntryId !== undefined) params.up_to_entry_id = forkInput.upToEntryId;
+      if (forkInput.targetCwd !== undefined) params.target_cwd = forkInput.targetCwd;
+      const frame = yield* sendControlRpc({
+        socketPath: endpoint.socketPath,
+        command: "daemon_fork_session",
+        params,
+        timeoutMs: DEFAULT_RPC_TIMEOUT_MS,
+      });
+      if (frame["success"] !== true) {
+        const message =
+          typeof frame["error"] === "string" && frame["error"].trim().length > 0
+            ? frame["error"].trim()
+            : "Pike daemon_fork_session returned an error response.";
+        return yield* new PikeDaemonSupervisorError({
+          operation: "daemon_fork_session",
+          detail: message,
+        });
+      }
+      const data = yield* Effect.try({
+        try: () => decodePikeForkSessionData(frame["data"]),
+        catch: (cause) =>
+          new PikeDaemonSupervisorError({
+            operation: "daemon_fork_session",
+            detail: "Invalid daemon_fork_session payload.",
+            cause,
+          }),
+      });
+      return {
+        sessionId: data.session_id,
+        sessionLocator: data.session_locator,
+        activeCursor: data.active_cursor,
+      };
     }),
   } satisfies PikeDaemonSupervisor;
 });
