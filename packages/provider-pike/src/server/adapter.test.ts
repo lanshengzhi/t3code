@@ -3909,6 +3909,7 @@ describe("PikeAdapterV2", () => {
         assert.strictEqual(controlForkCalls.length, 1);
         assert.deepStrictEqual(controlForkCalls[0]?.params, {
           source_key: `t3:${PIKE_INSTANCE_ID}:${THREAD_ID}`,
+          source_locator: `${tempDir}/sessions/session_1.jsonl`,
           up_to_turn_id: "turn_1",
           target_cwd: worktreeDir,
         });

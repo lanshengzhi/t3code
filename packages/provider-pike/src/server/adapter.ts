@@ -1309,6 +1309,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           targetCwd: string,
           selection: ModelSelection,
           runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+          overrideResumeLocator?: string,
         ) {
           yield* cancelAllAuthRefreshes;
           yield* client.close.pipe(Effect.ignore);
@@ -1322,6 +1323,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             runtimePolicy,
             mcpConfig,
           });
+          const resumeLocator = overrideResumeLocator?.trim() || projector.state.sessionLocator;
           const spec = buildPikeSessionSpec({
             settings: effectiveSettings,
             modelSelection: selection,
@@ -1330,9 +1332,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             mcpBundle,
             historyProjection: defaultProjection,
             planMode: runtimePolicy.interactionMode === "plan",
-            ...(projector.state.sessionLocator.length > 0
-              ? { resumeLocator: projector.state.sessionLocator }
-              : {}),
+            ...(resumeLocator.length > 0 ? { resumeLocator } : {}),
           });
           const reattached = yield* attachWithCompatibilityCheck({
             providerSessionId: sessionInput.providerSessionId,
@@ -1432,8 +1432,20 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         }),
         ensureThread: Effect.fn("PikeAdapterV2.ensureThread")(function* (input) {
           const targetCwd = input.runtimePolicy.cwd ?? currentCwd;
-          if (targetCwd !== currentCwd) {
-            yield* reattachForWorkspaceChange(targetCwd, input.modelSelection, input.runtimePolicy);
+          const requestedLocator =
+            input.existingProviderThread?.nativeThreadRef?.nativeId?.trim() || undefined;
+          const currentNativeId = projector.state.sessionLocator || projector.state.sessionId;
+          const needsLocatorReattach =
+            requestedLocator !== undefined &&
+            requestedLocator !== projector.state.sessionLocator &&
+            requestedLocator !== currentNativeId;
+          if (targetCwd !== currentCwd || needsLocatorReattach) {
+            yield* reattachForWorkspaceChange(
+              targetCwd,
+              input.modelSelection,
+              input.runtimePolicy,
+              requestedLocator,
+            );
           } else {
             yield* syncExecutionPolicy(input.runtimePolicy);
             yield* syncPlanMode(input.runtimePolicy);
@@ -1454,8 +1466,20 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           const targetPolicy = input.runtimePolicy ?? currentRuntimePolicy;
           const targetCwd = targetPolicy.cwd ?? currentCwd;
           const targetSelection = input.modelSelection ?? currentSelection;
-          if (targetCwd !== currentCwd) {
-            yield* reattachForWorkspaceChange(targetCwd, targetSelection, targetPolicy);
+          const requestedLocator =
+            input.providerThread.nativeThreadRef?.nativeId?.trim() || undefined;
+          const currentNativeId = projector.state.sessionLocator || projector.state.sessionId;
+          const needsLocatorReattach =
+            requestedLocator !== undefined &&
+            requestedLocator !== projector.state.sessionLocator &&
+            requestedLocator !== currentNativeId;
+          if (targetCwd !== currentCwd || needsLocatorReattach) {
+            yield* reattachForWorkspaceChange(
+              targetCwd,
+              targetSelection,
+              targetPolicy,
+              requestedLocator,
+            );
           } else {
             if (input.runtimePolicy !== undefined) {
               yield* syncExecutionPolicy(input.runtimePolicy);
@@ -1929,19 +1953,30 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             upToTurnId = nativeTurnId;
           }
 
+          const sourceKey =
+            input.sourceProviderThread.appThreadId !== null
+              ? buildDaemonSessionKey(
+                  input.sourceProviderThread.providerInstanceId ?? options.instanceId,
+                  input.sourceProviderThread.appThreadId,
+                )
+              : undefined;
+          const sourceLocator =
+            input.sourceProviderThread.nativeThreadRef?.nativeId?.trim() || undefined;
           const targetCwd = input.runtimePolicy?.cwd?.trim() || undefined;
           const daemonSocket = yield* supervisor.runningSocketPath;
           const forked =
             daemonSocket !== undefined
               ? yield* supervisor
                   .forkSession({
-                    sourceKey: daemonKey,
+                    ...(sourceKey !== undefined ? { sourceKey } : {}),
+                    ...(sourceLocator !== undefined ? { sourceLocator } : {}),
                     ...(upToTurnId !== undefined ? { upToTurnId } : {}),
                     ...(targetCwd !== undefined ? { targetCwd } : {}),
                   })
                   .pipe(Effect.mapError(forkError))
               : yield* client
                   .forkSession({
+                    ...(sourceLocator !== undefined ? { sourceLocator } : {}),
                     ...(upToTurnId !== undefined ? { upToTurnId } : {}),
                     ...(targetCwd !== undefined ? { targetCwd } : {}),
                   })
@@ -1953,12 +1988,13 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             nativeThreadId,
             providerInstanceId: options.instanceId,
           });
+          const attachesTargetSession = input.targetThreadId === sessionInput.threadId;
           const forkNow = yield* DateTime.now;
-          return {
+          const forkedThread = {
             id: forkedThreadId,
             driver: PIKE_PROVIDER,
             providerInstanceId: options.instanceId,
-            providerSessionId: null,
+            providerSessionId: attachesTargetSession ? sessionInput.providerSessionId : null,
             appThreadId: input.targetThreadId,
             ownerNodeId: input.ownerNodeId ?? null,
             nativeThreadRef: {
@@ -1991,6 +2027,16 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             createdAt: forkNow,
             updatedAt: forkNow,
           } satisfies OrchestrationV2ProviderThread;
+          if (attachesTargetSession) {
+            yield* reattachForWorkspaceChange(
+              targetCwd ?? currentCwd,
+              input.modelSelection ?? currentSelection,
+              input.runtimePolicy ?? currentRuntimePolicy,
+              nativeThreadId,
+            ).pipe(Effect.mapError(forkError));
+            projector.setProviderThread(forkedThread);
+          }
+          return forkedThread;
         }),
       } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
     }),
