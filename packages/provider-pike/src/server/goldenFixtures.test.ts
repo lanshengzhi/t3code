@@ -14,7 +14,7 @@ import {
 const FIXTURES_DIR = new URL("./__fixtures__", import.meta.url);
 
 describe("PIKE_BIN golden-transcript sync and validation", () => {
-  it.live("validates all 7 checked-in golden fixtures against provider-pike Effect Schemas", () =>
+  it.live("validates all 12 checked-in golden fixtures against provider-pike Effect Schemas", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
       const fixturesDir = yield* path.fromFileUrl(FIXTURES_DIR);
@@ -24,7 +24,7 @@ describe("PIKE_BIN golden-transcript sync and validation", () => {
         report.files.map((entry) => entry.file),
         [...PIKE_GOLDEN_FIXTURE_FILES],
       );
-      assert.strictEqual(report.files.length, 7);
+      assert.strictEqual(report.files.length, 12);
       for (const entry of report.files) {
         assert.isAtLeast(entry.frameCount, 1);
       }
@@ -120,7 +120,7 @@ process.exit(0);
         });
 
         assert.strictEqual(syncResult.mode, "sync");
-        assert.strictEqual(syncResult.files.length, 7);
+        assert.strictEqual(syncResult.files.length, 12);
 
         for (const file of PIKE_GOLDEN_FIXTURE_FILES) {
           const expectedBytes = yield* fs.readFile(path.join(checkedInDir, file));
@@ -138,7 +138,7 @@ process.exit(0);
           runTests: false,
         });
         assert.strictEqual(checkResult.mode, "check");
-        assert.strictEqual(checkResult.files.length, 7);
+        assert.strictEqual(checkResult.files.length, 12);
 
         // Verify exact generator invocations
         const invocationsRaw = yield* fs.readFileString(markerPath);

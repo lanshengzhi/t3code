@@ -191,6 +191,15 @@ function startGoldenReplayUnixServer(input: {
               const expectedCmd = String(expectedFrame.command ?? "");
               cursor += 1;
 
+              if (req.type === "host_response") {
+                assert.strictEqual(expectedFrame.type, "host_response");
+                assert.strictEqual(req.id, expectedFrame.id);
+                assert.strictEqual(req.ok, expectedFrame.ok);
+                assert.deepStrictEqual(req.result, expectedFrame.result);
+                flushInboundUntilNextOutbound(socket);
+                continue;
+              }
+
               if (cmd === "daemon_attach" && expectedCmd === "initialize") {
                 const params = (req.params ?? {}) as Record<string, unknown>;
                 const spec = (params.session_spec ?? {}) as Record<string, unknown>;
@@ -2620,6 +2629,743 @@ describe("PikeAdapterV2", () => {
           turn2Events.some((ev) => ev.type === "turn.terminal" && ev.status === "completed"),
         );
         assert.strictEqual(switchAttempts, 3);
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "replays verbatim golden transcript 08: negotiated M2 capabilities, set_plan_mode sync, /plan, and read-only ceiling",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-g08-" });
+        const socketPath = NodePath.join(tempDir, "daemon.sock");
+        const transcript = yield* loadVerbatimPikeReplayTranscript(
+          "08_plan_mode_and_read_only_ceiling.jsonl",
+          "plan-mode-and-read-only-ceiling",
+          tempDir,
+        );
+        // Filter out fixture-only diagnostic commands (redundant set_plan_mode noop, bare /plan off, get_snapshot, trailing /plan)
+        // that exercise Pike internals rather than adapter turn flow, keeping the exact verbatim s2c bursts intact.
+        const filteredEntries: Array<ProviderReplayTranscript["entries"][number]> = [];
+        let skipUntilNextOutbound = false;
+        for (const entry of transcript.entries) {
+          if (entry.type === "expect_outbound") {
+            const frame = entry.frame as Record<string, unknown>;
+            const id = String(frame.id ?? "");
+            if (
+              id === "pm-noop" ||
+              id === "slash-off" ||
+              id === "snap-meta" ||
+              id === "slash-toggle"
+            ) {
+              skipUntilNextOutbound = true;
+              continue;
+            }
+            skipUntilNextOutbound = false;
+          }
+          if (!skipUntilNextOutbound) {
+            filteredEntries.push(entry);
+          }
+        }
+        // Renumber remaining patch revisions monotonically after filtering skipped fixture bursts
+        let nextRev = 1;
+        const replayTranscript: ProviderReplayTranscript = {
+          ...transcript,
+          entries: filteredEntries.map((entry) => {
+            if (entry.type !== "emit_inbound") return entry;
+            const frame = entry.frame as Record<string, unknown>;
+            if (frame.type === "event" && frame.event === "patch") {
+              const updated = { ...frame, revision: nextRev };
+              nextRev += 1;
+              return { ...entry, frame: updated };
+            }
+            return entry;
+          }),
+        };
+
+        const { seenRequests } = yield* startGoldenReplayUnixServer({
+          socketPath,
+          transcript: replayTranscript,
+        });
+
+        const adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
+        });
+
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "mock/mock-golden",
+        };
+        const defaultPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: tempDir,
+        });
+        const planPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+          cwd: tempDir,
+        });
+
+        const session = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: selection,
+          runtimePolicy: defaultPolicy,
+        });
+
+        // Negotiated M2 planning capabilities are enabled; lifecycle flags remain false until enabled.
+        assert.strictEqual(session.providerSession.capabilities.streaming.streamsPlanText, true);
+        assert.strictEqual(session.providerSession.capabilities.planning.emitsPlanUpdated, true);
+        assert.strictEqual(session.providerSession.capabilities.planning.emitsTodoList, true);
+        assert.strictEqual(session.providerSession.capabilities.planning.emitsProposedPlan, true);
+        assert.strictEqual(
+          session.providerSession.capabilities.planning.planDeltasHaveItemIds,
+          true,
+        );
+        assert.strictEqual(
+          session.providerSession.capabilities.planning.supportsStructuredQuestions,
+          true,
+        );
+        assert.strictEqual(session.providerSession.capabilities.threads.canForkThread, false);
+        assert.strictEqual(session.providerSession.capabilities.threads.canRollbackThread, false);
+
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+
+        // Switching interactionMode default -> plan triggers set_plan_mode(true)
+        const providerThread = yield* session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: planPolicy,
+        });
+        const appThread = makeAppThread(tempDir, selection);
+
+        // Turn 1: stays in planPolicy -> must NOT send redundant set_plan_mode!
+        yield* session.startTurn({
+          ...makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 1,
+            prompt: "/plan Inspect and verify read-only ceiling",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+          runtimePolicy: planPolicy,
+        });
+
+        // Wait for mandatory bash tool_approval in Plan Mode and approve it
+        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        for (;;) {
+          const ev = yield* Queue.take(eventQueue);
+          events.push(ev);
+          if (ev.type === "runtime_request.updated" && ev.runtimeRequest.status === "pending") {
+            assert.strictEqual(ev.runtimeRequest.kind, "command");
+            yield* session.respondToRuntimeRequest({
+              requestId: ev.runtimeRequest.id,
+              decision: "accept",
+            });
+          }
+          if (ev.type === "turn.terminal") break;
+        }
+
+        const setPlanModeReqs = seenRequests.filter((r) => r.command === "set_plan_mode");
+        assert.strictEqual(setPlanModeReqs.length, 1);
+        assert.deepStrictEqual(setPlanModeReqs[0]?.params, { plan_mode: true });
+
+        // Write was denied by Plan Mode read-only ceiling; bash succeeded after approval.
+        const writeItem = events.find(
+          (e) =>
+            e.type === "turn_item.updated" &&
+            e.turnItem.type === "file_change" &&
+            e.turnItem.status === "failed",
+        );
+        assert.isDefined(writeItem);
+        const bashItem = events.find(
+          (e) =>
+            e.type === "turn_item.updated" &&
+            e.turnItem.type === "command_execution" &&
+            e.turnItem.status === "completed",
+        );
+        assert.isDefined(bashItem);
+        const terminal = events.find((e) => e.type === "turn.terminal");
+        assert.isDefined(terminal);
+        if (terminal?.type === "turn.terminal") {
+          assert.strictEqual(terminal.status, "completed");
+        }
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "replays verbatim golden transcript 09: todo_list, streaming proposed_plan, structured_question validation_error retry, and cancel-to-aborted",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-g09-" });
+        const socketPath = NodePath.join(tempDir, "daemon.sock");
+        const transcript = yield* loadVerbatimPikeReplayTranscript(
+          "09_planning_tools_and_structured_questions.jsonl",
+          "planning-tools-and-structured-questions",
+          tempDir,
+        );
+        yield* startGoldenReplayUnixServer({
+          socketPath,
+          transcript,
+        });
+
+        const adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: socketPath }),
+          environment: {},
+        });
+
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "mock/mock-golden",
+        };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: tempDir,
+        });
+
+        const session = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: selection,
+          runtimePolicy,
+        });
+
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+
+        const providerThread = yield* session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy,
+        });
+        const appThread = makeAppThread(tempDir, selection);
+
+        // Turn 1: update_todo -> streaming propose_plan -> ask_user (validation_error retry -> valid answer)
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 1,
+            prompt: "Create checklist, stream plan, and ask user.",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+
+        const turn1Events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        let sqRequestId:
+          | ProviderAdapter.ProviderAdapterV2RuntimeRequestResponseInput["requestId"]
+          | undefined;
+        let sawUserInputItem = false;
+        for (;;) {
+          const ev = yield* Queue.take(eventQueue);
+          turn1Events.push(ev);
+          if (ev.type === "runtime_request.updated" && ev.runtimeRequest.status === "pending") {
+            assert.strictEqual(ev.runtimeRequest.kind, "user_input");
+            sqRequestId = ev.runtimeRequest.id;
+          }
+          if (ev.type === "turn_item.updated" && ev.turnItem.type === "user_input_request") {
+            sawUserInputItem = true;
+          }
+          if (sqRequestId !== undefined && sawUserInputItem) {
+            break;
+          }
+        }
+        assert.isDefined(sqRequestId);
+
+        // Verify user_input_request item normalization (initial_answer: ["fast"] -> "fast", minSelections: 2)
+        const userInputItem = turn1Events.find(
+          (e) => e.type === "turn_item.updated" && e.turnItem.type === "user_input_request",
+        );
+        assert.isDefined(userInputItem);
+        if (
+          userInputItem?.type === "turn_item.updated" &&
+          userInputItem.turnItem.type === "user_input_request"
+        ) {
+          assert.strictEqual(userInputItem.turnItem.questions.length, 1);
+          const q = userInputItem.turnItem.questions[0]!;
+          assert.strictEqual(q.id, "q_mode");
+          assert.strictEqual(q.multiSelect, true);
+          assert.strictEqual(q.minSelections, 2);
+          assert.strictEqual(q.allowCustomAnswer, false);
+          assert.strictEqual(q.initialAnswer, "fast");
+          assert.strictEqual(q.required, true);
+        }
+
+        // First attempt: only 1 selection -> Pike returns validation_error -> fails cleanly WITHOUT dropping open request!
+        const invalidExit = yield* Effect.exit(
+          session.respondToRuntimeRequest({
+            requestId: sqRequestId!,
+            answers: { q_mode: ["fast"] },
+          }),
+        );
+        assert.isTrue(Exit.isFailure(invalidExit));
+        if (Exit.isFailure(invalidExit)) {
+          assert.include(String(invalidExit.cause), "at least 2 selection");
+        }
+
+        // Second attempt on the SAME requestId with 2 selections -> succeeds!
+        yield* session.respondToRuntimeRequest({
+          requestId: sqRequestId!,
+          answers: { q_mode: ["fast", "safe"] },
+        });
+
+        for (;;) {
+          const ev = yield* Queue.take(eventQueue);
+          turn1Events.push(ev);
+          if (ev.type === "turn.terminal") break;
+        }
+
+        // Assert todo_list projection ("in_progress" -> "running")
+        const todoItems = turn1Events.filter(
+          (e) => e.type === "turn_item.updated" && e.turnItem.type === "todo_list",
+        );
+        assert.strictEqual(todoItems.length, 1);
+        if (
+          todoItems[0]?.type === "turn_item.updated" &&
+          todoItems[0].turnItem.type === "todo_list"
+        ) {
+          assert.strictEqual(todoItems[0].turnItem.explanation, "Milestone 2 plan");
+          assert.deepStrictEqual(todoItems[0].turnItem.steps, [
+            { id: "1", text: "Draft plan", status: "running" },
+            { id: "2", text: "Confirm choices", status: "pending" },
+          ]);
+        }
+
+        // Assert streaming proposed_plan deltas (streaming: true -> true -> false) with stable planId
+        const proposedPlanItems = turn1Events
+          .filter((e) => e.type === "turn_item.updated" && e.turnItem.type === "proposed_plan")
+          .map((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "proposed_plan"
+              ? e.turnItem
+              : undefined,
+          )
+          .filter((item) => item !== undefined);
+        assert.strictEqual(proposedPlanItems.length, 3);
+        assert.strictEqual(proposedPlanItems[0]!.streaming, true);
+        assert.strictEqual(proposedPlanItems[1]!.streaming, true);
+        assert.strictEqual(proposedPlanItems[2]!.streaming, false);
+        assert.strictEqual(proposedPlanItems[0]!.planId, proposedPlanItems[1]!.planId);
+        assert.strictEqual(proposedPlanItems[1]!.planId, proposedPlanItems[2]!.planId);
+        assert.strictEqual(proposedPlanItems[2]!.title, "Golden Plan");
+        assert.strictEqual(proposedPlanItems[2]!.markdown, "# Golden Plan\n- Step 1\n- Step 2\n");
+
+        // Assert plan.updated events (1 todo_list + 3 proposed_plan: draft -> draft -> active)
+        const planUpdatedEvents = turn1Events
+          .filter((e) => e.type === "plan.updated")
+          .map((e) => (e.type === "plan.updated" ? e.plan : undefined))
+          .filter((p) => p !== undefined);
+        assert.strictEqual(planUpdatedEvents.filter((p) => p.kind === "todo_list").length, 1);
+        const proposedPlanArtifacts = planUpdatedEvents.filter((p) => p.kind === "proposed_plan");
+        assert.deepStrictEqual(
+          proposedPlanArtifacts.map((p) => p.status),
+          ["draft", "draft", "active"],
+        );
+
+        // No noisy generic dynamic_tool items for update_todo / propose_plan / ask_user
+        const genericTools = turn1Events.filter(
+          (e) => e.type === "turn_item.updated" && e.turnItem.type === "dynamic_tool",
+        );
+        assert.strictEqual(genericTools.length, 0);
+
+        // Turn 2: ask_user -> cancel -> interaction_cancelled -> aborted -> interrupted
+        yield* session.startTurn(
+          makeTurnInput({
+            appThread,
+            providerThread,
+            runOrdinal: 2,
+            prompt: "Ask user then cancel.",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+        );
+
+        const turn2Events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        for (;;) {
+          const ev = yield* Queue.take(eventQueue);
+          turn2Events.push(ev);
+          if (ev.type === "runtime_request.updated" && ev.runtimeRequest.status === "pending") {
+            yield* session.respondToRuntimeRequest({
+              requestId: ev.runtimeRequest.id,
+              decision: "cancel",
+            });
+          }
+          if (ev.type === "turn.terminal") break;
+        }
+
+        const turn2Terminal = turn2Events.find((e) => e.type === "turn.terminal");
+        assert.isDefined(turn2Terminal);
+        if (turn2Terminal?.type === "turn.terminal") {
+          assert.strictEqual(turn2Terminal.status, "interrupted");
+        }
+      }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
+  );
+
+  it.live(
+    "degrades gracefully on M1-only binary without plan_mode/structured_questions, preserves /plan toggles when interactionMode stays constant, and expires pending questions on disconnect",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "pike-m1-degrade-" });
+        const m1SocketPath = NodePath.join(tempDir, "m1.sock");
+        const m2SocketPath = NodePath.join(tempDir, "m2.sock");
+
+        const m1SeenCommands: Array<string> = [];
+        const m2SeenFrames: Array<Record<string, unknown>> = [];
+        let m2ActiveSocket: NodeNet.Socket | undefined;
+
+        const makeSimpleServer = (
+          socketPath: string,
+          capabilities: ReadonlyArray<string>,
+          onFrame: (frame: Record<string, unknown>, socket: NodeNet.Socket) => void,
+        ) =>
+          Effect.acquireRelease(
+            Effect.callback<NodeNet.Server>((resume) => {
+              const srv = NodeNet.createServer((socket) => {
+                let rev = 1;
+                let turnSeq = 0;
+                let buf = "";
+                socket.on("data", (chunk) => {
+                  buf += chunk.toString("utf8");
+                  const parts = buf.split("\n");
+                  buf = parts.pop() ?? "";
+                  for (const line of parts) {
+                    if (!line.trim()) continue;
+                    const frame = JSON.parse(line) as Record<string, unknown>;
+                    onFrame(frame, socket);
+                    const cmd = String(frame.command ?? "");
+                    const id = String(frame.id ?? "");
+                    if (cmd === "daemon_attach") {
+                      socket.write(
+                        JSON.stringify({
+                          id,
+                          type: "response",
+                          command: "daemon_attach",
+                          success: true,
+                          data: {
+                            key: "k",
+                            session_id: "sid_1",
+                            session_locator: "",
+                            cwd: tempDir,
+                            model: "mock-golden",
+                            reused: false,
+                            pike_version: "0.1.0",
+                            protocol_version: 1,
+                            capabilities,
+                            history_projection: "metadata_only",
+                          },
+                        }) + "\n",
+                      );
+                      socket.write(
+                        JSON.stringify({
+                          type: "event",
+                          event: "snapshot",
+                          revision: rev,
+                          history_projection: "metadata_only",
+                          snapshot: {
+                            revision: rev,
+                            session_id: "sid_1",
+                            session_timestamp: "2026-12-09T12:00:00Z",
+                            session_locator: "",
+                            session_dir: "",
+                            cwd: tempDir,
+                            session_name: "",
+                            provider: "mock",
+                            model: "mock-golden",
+                            thinking_level: "off",
+                            cache_retention: "short",
+                            prompt_cache_scope: "prefix",
+                            steering_mode: "one_at_a_time",
+                            follow_up_mode: "one_at_a_time",
+                            auto_compaction_enabled: true,
+                            auto_retry_enabled: true,
+                            persisted: false,
+                            status: "idle",
+                            active_cursor: "",
+                            record_count: 0,
+                            retained_turn_ids: [],
+                            unsupported_record_count: 0,
+                            has_deferred_prefix: false,
+                            has_committed_genesis: false,
+                            lineage: [],
+                            records: [],
+                            labels: [],
+                            prompt: "",
+                            active_turn_id: "",
+                            last_turn_id: "",
+                            last_prompt_dropped: false,
+                            streaming_text: "",
+                            streaming_reasoning: "",
+                            streaming_tool_calls: [],
+                            active_tools: [],
+                            active_background_jobs: [],
+                            execution_policy: { preset: "full_access" },
+                            pending_interactions: [],
+                            recovery: { phase: "idle" },
+                            queued_prompts: [],
+                            prompt_runs: 0,
+                            interrupt_requested: false,
+                            last_outcome: "completed",
+                            resources: {
+                              config_dir: `${tempDir}/config`,
+                              project_trusted: true,
+                              project_trust_state: "trusted",
+                              has_trust_requiring_resources: false,
+                              detected_local_resources: [],
+                              enable_skill_commands: true,
+                              reload_generation: 0,
+                              skills: [],
+                              prompt_templates: [],
+                              diagnostics: [],
+                            },
+                            mcp_servers: [],
+                            turn_settled: true,
+                            quiescent: true,
+                          },
+                        }) + "\n",
+                      );
+                    } else if (cmd === "set_plan_mode") {
+                      const planMode = Boolean(
+                        (frame.params as Record<string, unknown> | undefined)?.plan_mode,
+                      );
+                      socket.write(
+                        JSON.stringify({
+                          id,
+                          type: "response",
+                          command: "set_plan_mode",
+                          success: true,
+                          data: { plan_mode: planMode, changed: true },
+                        }) + "\n",
+                      );
+                    } else if (cmd === "submit_prompt") {
+                      turnSeq += 1;
+                      const turnId = `turn_${turnSeq}`;
+                      const prompt = String(
+                        (frame.params as Record<string, unknown> | undefined)?.prompt ?? "",
+                      );
+                      socket.write(
+                        JSON.stringify({
+                          id,
+                          type: "response",
+                          command: "submit_prompt",
+                          success: true,
+                          data: { queued: false, turn_id: turnId },
+                        }) + "\n",
+                      );
+                      if (prompt === "ask-and-disconnect") {
+                        socket.write(
+                          JSON.stringify({
+                            type: "host_request",
+                            id: "hr_disc",
+                            kind: "structured_question",
+                            interaction_id: "int_disc",
+                            turn_id: turnId,
+                            tool_call_id: "c_disc",
+                            payload: {
+                              questions: [
+                                {
+                                  id: "q1",
+                                  header: "Pick",
+                                  question: "Pick one",
+                                  options: [],
+                                },
+                              ],
+                            },
+                          }) + "\n",
+                        );
+                      } else {
+                        rev += 1;
+                        socket.write(
+                          JSON.stringify({
+                            type: "event",
+                            event: "patch",
+                            revision: rev,
+                            patch: {
+                              kind: "run_finished",
+                              outcome: "completed",
+                              finish_reason: "stop",
+                              turn_id: turnId,
+                              prompt_dropped: false,
+                            },
+                          }) + "\n",
+                        );
+                      }
+                    }
+                  }
+                });
+              });
+              srv.listen(socketPath, () => resume(Effect.succeed(srv)));
+            }),
+            (srv) =>
+              Effect.callback<void>((resume) => {
+                srv.close(() => resume(Effect.void));
+              }),
+          );
+
+        yield* makeSimpleServer(m1SocketPath, ["host_protocol_v1", "execution_policy"], (frame) => {
+          if (frame.command) m1SeenCommands.push(String(frame.command));
+        });
+        yield* makeSimpleServer(
+          m2SocketPath,
+          ["host_protocol_v1", "execution_policy", "plan_mode", "structured_questions"],
+          (frame, socket) => {
+            m2ActiveSocket = socket;
+            m2SeenFrames.push(frame);
+          },
+        );
+
+        const selection: ModelSelection = {
+          instanceId: PIKE_INSTANCE_ID,
+          model: "mock/mock-golden",
+        };
+        const defaultPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: tempDir,
+        });
+        const planPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+          cwd: tempDir,
+        });
+
+        // 1. M1-only binary: planning capabilities are false, changing interactionMode never calls set_plan_mode.
+        const m1Adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: m1SocketPath }),
+          environment: {},
+        });
+        const m1Session = yield* m1Adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: selection,
+          runtimePolicy: defaultPolicy,
+        });
+        assert.strictEqual(m1Session.providerSession.capabilities.streaming.streamsPlanText, false);
+        assert.strictEqual(m1Session.providerSession.capabilities.planning.emitsPlanUpdated, false);
+        assert.strictEqual(
+          m1Session.providerSession.capabilities.planning.supportsStructuredQuestions,
+          false,
+        );
+        yield* m1Session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: planPolicy,
+        });
+        assert.isFalse(m1SeenCommands.includes("set_plan_mode"));
+
+        // 2. M2 binary: opens with interactionMode: "plan" (sets SessionSpec.plan_mode: true),
+        //    diff-only syncs default once, then preserves /plan across subsequent default-mode turns,
+        //    and expires open structured_question on transport disconnect.
+        const m2Adapter = yield* makePikeAdapterV2({
+          instanceId: PIKE_INSTANCE_ID,
+          settings: decodePikeSettings({ enabled: true, daemonSocketPath: m2SocketPath }),
+          environment: {},
+        });
+        const m2Session = yield* m2Adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: ProviderSessionId.make("provider-session-pike-m2-2"),
+          modelSelection: selection,
+          runtimePolicy: planPolicy,
+        });
+        const m2Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* m2Session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(m2Events, event).pipe(Effect.asVoid)),
+          Effect.ignore,
+          Effect.forkScoped,
+        );
+        const attachFrame = m2SeenFrames.find((f) => f.command === "daemon_attach");
+        assert.strictEqual(
+          (
+            (attachFrame?.params as Record<string, unknown>)?.session_spec as Record<
+              string,
+              unknown
+            >
+          )?.plan_mode,
+          true,
+        );
+
+        const m2Thread = yield* m2Session.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: planPolicy,
+        });
+        const appThread = makeAppThread(tempDir, selection);
+
+        // Switching plan -> default sends set_plan_mode(false) ONCE
+        yield* m2Session.startTurn({
+          ...makeTurnInput({
+            appThread,
+            providerThread: m2Thread,
+            runOrdinal: 1,
+            prompt: "switch back to default",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+          runtimePolicy: defaultPolicy,
+        });
+        yield* collectUntilTerminal(m2Events);
+
+        // Next turn still sends defaultPolicy (Web Composer default) -> must NOT send set_plan_mode again!
+        yield* m2Session.startTurn({
+          ...makeTurnInput({
+            appThread,
+            providerThread: m2Thread,
+            runOrdinal: 2,
+            prompt: "/plan enable via slash",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+          runtimePolicy: defaultPolicy,
+        });
+        yield* collectUntilTerminal(m2Events);
+
+        const m2SetPlanCalls = m2SeenFrames.filter((f) => f.command === "set_plan_mode");
+        assert.strictEqual(m2SetPlanCalls.length, 1);
+        assert.deepStrictEqual(m2SetPlanCalls[0]?.params, { plan_mode: false });
+
+        // Disconnect while structured_question is pending -> settles as expired + transport_error terminal
+        yield* m2Session.startTurn({
+          ...makeTurnInput({
+            appThread,
+            providerThread: m2Thread,
+            runOrdinal: 3,
+            prompt: "ask-and-disconnect",
+            modelSelection: selection,
+            cwd: tempDir,
+          }),
+          runtimePolicy: defaultPolicy,
+        });
+        const discEvents: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        for (;;) {
+          const ev = yield* Queue.take(m2Events);
+          discEvents.push(ev);
+          if (ev.type === "runtime_request.updated" && ev.runtimeRequest.status === "pending") {
+            m2ActiveSocket?.destroy();
+          }
+          if (ev.type === "turn.terminal") break;
+        }
+        assert.isTrue(
+          discEvents.some(
+            (ev) => ev.type === "runtime_request.updated" && ev.runtimeRequest.status === "expired",
+          ),
+        );
       }).pipe(Effect.scoped, Effect.provide(makeTestLayer())),
   );
 });

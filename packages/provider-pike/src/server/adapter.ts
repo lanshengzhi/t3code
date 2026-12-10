@@ -56,12 +56,15 @@ import {
   PIKE_T3_MCP_SERVER_NAME,
   buildMcpElicitationHostResult,
   buildPikeExecutionPolicySpec,
+  buildStructuredQuestionHostResult,
   buildToolApprovalHostResult,
   decodePikeMcpAuthRefreshPayload,
   decodePikeMcpElicitationPayload,
+  decodePikeStructuredQuestionPayload,
   decodePikeToolApprovalPayload,
   describeMcpElicitationOptions,
   describeToolApproval,
+  mapPikeStructuredQuestionsToUserInput,
   resolveProjectTrustOverride,
   serializeExecutionPolicyKey,
 } from "./safety.ts";
@@ -169,6 +172,29 @@ const PIKE_CAPABILITIES_M1 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+function buildPikeCapabilities(
+  negotiatedCapabilities?: ReadonlyArray<string>,
+): OrchestrationV2ProviderCapabilities {
+  const capSet = new Set(negotiatedCapabilities ?? []);
+  const hasPlanMode = capSet.has("plan_mode");
+  const hasStructuredQuestions = capSet.has("structured_questions");
+
+  return {
+    ...PIKE_CAPABILITIES_M1,
+    streaming: {
+      ...PIKE_CAPABILITIES_M1.streaming,
+      streamsPlanText: hasPlanMode,
+    },
+    planning: {
+      emitsPlanUpdated: hasPlanMode,
+      emitsTodoList: hasPlanMode,
+      emitsProposedPlan: hasPlanMode,
+      supportsStructuredQuestions: hasStructuredQuestions,
+      planDeltasHaveItemIds: hasPlanMode,
+    },
+  };
+}
+
 interface LiveSessionGenesisEntry {
   readonly threadId: ThreadId;
   hasCommittedGenesis: boolean;
@@ -236,6 +262,7 @@ function buildPikeSessionSpec(input: {
   readonly executionPolicy: PikeExecutionPolicySpecWire;
   readonly mcpBundle: PikeMcpSessionBundle;
   readonly historyProjection: PikeHistoryProjection;
+  readonly planMode?: boolean;
   readonly resumeLocator?: string;
 }): PikeSessionSpecWire {
   const model = normalizeModelForPike(input.modelSelection.model);
@@ -259,6 +286,7 @@ function buildPikeSessionSpec(input: {
     ...(cacheRetention && cacheRetention.length > 0 ? { cache_retention: cacheRetention } : {}),
     ...(promptCacheScope !== undefined ? { prompt_cache_scope: promptCacheScope } : {}),
     ...(codemode !== undefined ? { codemode } : {}),
+    ...(input.planMode === true ? { plan_mode: true } : {}),
     execution_policy: input.executionPolicy,
     ...(trustOverride !== undefined ? { project_trust_override: trustOverride } : {}),
     ...(input.mcpBundle.disabledSkills.length > 0
@@ -367,6 +395,7 @@ export interface MakePikeAdapterV2Options {
   readonly refreshMcpAuthHeaders?: (
     input: PikeMcpAuthRefreshInput,
   ) => Effect.Effect<Readonly<Record<string, string>> | undefined, PikeMcpAuthRefreshError>;
+  readonly getNegotiatedCapabilities?: () => Effect.Effect<ReadonlyArray<string> | undefined>;
 }
 
 export type PikeAdapterV2DriverEnv =
@@ -411,6 +440,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
   const liveSessions = new Map<ProviderSessionId, LiveSessionGenesisEntry>();
   const committedGenesisThreads = new Set<ThreadId>();
   const defaultProjection = options.historyProjection ?? DEFAULT_HISTORY_PROJECTION;
+  let lastNegotiatedCapabilities: ReadonlyArray<string> | undefined;
 
   const attachWithCompatibilityCheck = Effect.fn("PikeAdapterV2.attachWithCompatibilityCheck")(
     function* (input: {
@@ -491,7 +521,16 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
     instanceId: options.instanceId,
     driver: PIKE_PROVIDER,
     checksVersionAtHandshake: true,
-    getCapabilities: () => Effect.succeed(PIKE_CAPABILITIES_M1),
+    getCapabilities: Effect.fn("PikeAdapterV2.getCapabilities")(function* () {
+      if (lastNegotiatedCapabilities !== undefined) {
+        return buildPikeCapabilities(lastNegotiatedCapabilities);
+      }
+      const fromProbe =
+        options.getNegotiatedCapabilities !== undefined
+          ? yield* options.getNegotiatedCapabilities()
+          : undefined;
+      return buildPikeCapabilities(fromProbe);
+    }),
     planSelectionTransition: (input) =>
       Effect.succeed(
         planPikeSelectionTransition(
@@ -518,6 +557,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         executionPolicy: initialExecutionPolicy,
         mcpBundle: initialMcpBundle,
         historyProjection: defaultProjection,
+        planMode: sessionInput.runtimePolicy.interactionMode === "plan",
         ...(sessionInput.initialNativeThreadId !== undefined
           ? { resumeLocator: sessionInput.initialNativeThreadId }
           : {}),
@@ -529,6 +569,8 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         sessionSpec: initialSpec,
         historyProjection: defaultProjection,
       });
+      lastNegotiatedCapabilities = handshake.capabilities;
+      let negotiatedCapabilities = new Set<string>(handshake.capabilities);
 
       const eventsQueue = yield* Queue.unbounded<
         ProviderAdapter.ProviderAdapterV2Event,
@@ -558,6 +600,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             handshake.snapshot.provider,
           ));
       let currentRuntimePolicy = sessionInput.runtimePolicy;
+      let lastObservedInteractionMode = sessionInput.runtimePolicy.interactionMode;
       let currentCwd = handshake.cwd || cwd;
       let appliedExecutionPolicyKey = serializeExecutionPolicyKey(initialExecutionPolicy);
       let appliedMcpServers = indexPikeMcpServers(initialMcpBundle.explicitMcpServers);
@@ -899,6 +942,54 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             yield* emitEvents(opened);
             return;
           }
+          if (frame.kind === "structured_question") {
+            const parsed = decodePikeStructuredQuestionPayload(frame.payload);
+            if (parsed._tag === "None") {
+              yield* client
+                .sendHostResponse({
+                  id: frame.id,
+                  ok: true,
+                  result: { outcome: "cancelled" },
+                })
+                .pipe(Effect.ignore);
+              return;
+            }
+            const payload = parsed.value;
+            const interactionId = frame.interaction_id ?? frame.id;
+            const activeTurn = projector.state.activeTurn;
+            const allocatedId = yield* idAllocator.allocate
+              .runtimeRequest({
+                driver: PIKE_PROVIDER,
+                ...(activeTurn !== null ? { providerTurnId: activeTurn.providerTurn.id } : {}),
+                nativeRequestId: interactionId,
+              })
+              .pipe(Effect.option);
+            if (allocatedId._tag === "None") {
+              yield* client
+                .sendHostResponse({
+                  id: frame.id,
+                  ok: true,
+                  result: { outcome: "cancelled" },
+                })
+                .pipe(Effect.ignore);
+              return;
+            }
+            const questions = mapPikeStructuredQuestionsToUserInput(payload);
+            const firstHeader = questions[0]?.header ?? "Questions";
+            const opened = projector.openStructuredQuestionInteraction({
+              requestId: allocatedId.value,
+              providerSessionId: sessionInput.providerSessionId,
+              fallbackThreadId: sessionInput.threadId,
+              hostRequestId: frame.id,
+              interactionId,
+              title: questions.length === 1 ? firstHeader : "Questions",
+              questions,
+              structuredQuestionPayload: payload,
+              now,
+            });
+            yield* emitEvents(opened);
+            return;
+          }
         }
       });
 
@@ -967,7 +1058,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         status: "ready",
         cwd: currentCwd,
         model: handshake.model || sessionInput.modelSelection.model,
-        capabilities: PIKE_CAPABILITIES_M1,
+        capabilities: buildPikeCapabilities(handshake.capabilities),
         createdAt: now,
         updatedAt: now,
         lastError: null,
@@ -1136,6 +1227,29 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         appliedExecutionPolicyKey = nextKey;
       });
 
+      const syncPlanMode = Effect.fn("PikeAdapterV2.syncPlanMode")(function* (
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+      ) {
+        const nextMode = runtimePolicy.interactionMode;
+        if (nextMode === lastObservedInteractionMode) {
+          return;
+        }
+        lastObservedInteractionMode = nextMode;
+        if (!negotiatedCapabilities.has("plan_mode")) {
+          return;
+        }
+        yield* client.setPlanMode(nextMode === "plan").pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: PIKE_PROVIDER,
+                detail: "Failed to update Pike Plan Mode.",
+                cause,
+              }),
+          ),
+        );
+      });
+
       const syncMcpServers = Effect.fn("PikeAdapterV2.syncMcpServers")(function* () {
         const latestConfig = yield* mcpSessions.read(sessionInput.threadId);
         const nextServers = indexPikeMcpServers(buildPikeExplicitMcpServers(latestConfig));
@@ -1181,6 +1295,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             executionPolicy,
             mcpBundle,
             historyProjection: defaultProjection,
+            planMode: runtimePolicy.interactionMode === "plan",
             ...(projector.state.sessionLocator.length > 0
               ? { resumeLocator: projector.state.sessionLocator }
               : {}),
@@ -1193,8 +1308,11 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           }).pipe(Scope.provide(runtimeScope));
           client = reattached.client;
           handshake = reattached.handshake;
+          lastNegotiatedCapabilities = handshake.capabilities;
+          negotiatedCapabilities = new Set<string>(handshake.capabilities);
           currentCwd = handshake.cwd || targetCwd;
           currentRuntimePolicy = runtimePolicy;
+          lastObservedInteractionMode = runtimePolicy.interactionMode;
           appliedExecutionPolicyKey = serializeExecutionPolicyKey(executionPolicy);
           appliedMcpServers = indexPikeMcpServers(mcpBundle.explicitMcpServers);
           projector.state.cwd = currentCwd;
@@ -1258,6 +1376,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             yield* reattachForWorkspaceChange(targetCwd, input.modelSelection, input.runtimePolicy);
           } else {
             yield* syncExecutionPolicy(input.runtimePolicy);
+            yield* syncPlanMode(input.runtimePolicy);
             yield* syncMcpServers();
           }
           const ensureNow = yield* DateTime.now;
@@ -1280,6 +1399,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           } else {
             if (input.runtimePolicy !== undefined) {
               yield* syncExecutionPolicy(input.runtimePolicy);
+              yield* syncPlanMode(input.runtimePolicy);
             }
             yield* syncMcpServers();
             if (input.modelSelection !== undefined) {
@@ -1302,6 +1422,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             );
           }
           yield* syncExecutionPolicy(input.runtimePolicy).pipe(
+            Effect.andThen(syncPlanMode(input.runtimePolicy)),
             Effect.andThen(syncMcpServers()),
             Effect.andThen(applyLiveSelectionOptions(currentSelection, input.modelSelection, true)),
             Effect.mapError((cause) => makeTurnStartError(input, cause)),
@@ -1331,6 +1452,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             );
           }
           yield* syncExecutionPolicy(input.runtimePolicy).pipe(
+            Effect.andThen(syncPlanMode(input.runtimePolicy)),
             Effect.andThen(syncMcpServers()),
             Effect.mapError((cause) => makeTurnStartError(input, cause)),
           );
@@ -1481,6 +1603,32 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
                   .resolveInteraction({
                     interaction_id: pending.interactionId,
                     kind: "mcp_elicitation",
+                    ...result,
+                  })
+                  .pipe(Effect.mapError(sendError));
+              }
+            } else if (
+              pending.kind === "structured_question" &&
+              pending.structuredQuestionPayload !== undefined
+            ) {
+              const result = buildStructuredQuestionHostResult(
+                pending.structuredQuestionPayload,
+                input,
+              );
+              if (pending.hostRequestId !== undefined) {
+                yield* client
+                  .sendHostResponse({
+                    id: pending.hostRequestId,
+                    ok: true,
+                    result,
+                    awaitInteractionId: pending.interactionId,
+                  })
+                  .pipe(Effect.mapError(sendError));
+              } else {
+                yield* client
+                  .resolveInteraction({
+                    interaction_id: pending.interactionId,
+                    kind: "structured_question",
                     ...result,
                   })
                   .pipe(Effect.mapError(sendError));

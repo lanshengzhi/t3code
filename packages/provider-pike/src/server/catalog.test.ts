@@ -158,7 +158,7 @@ describe("Pike probe schema & catalog mapping (real golden fixtures)", () => {
     const settings = decodePikeSettings({});
     const { models: machineModels } = buildPikeModelsAndSubProviders(machineProbe, settings);
 
-    // Undecided workspace: untrusted, no workspaceModels, no skills/slashCommands.
+    // Undecided workspace: untrusted, no workspaceModels, no project skills, only builtin slashCommands (/plan, /compact).
     const undecidedOverlay = buildPikeWorkspaceOverlay(
       machineProbe,
       machineModels,
@@ -167,9 +167,29 @@ describe("Pike probe schema & catalog mapping (real golden fixtures)", () => {
     );
     assert.strictEqual(undecidedOverlay.workspaceModels, undefined);
     assert.deepStrictEqual(undecidedOverlay.skills, []);
-    assert.deepStrictEqual(undecidedOverlay.slashCommands, []);
+    assert.deepStrictEqual(
+      undecidedOverlay.slashCommands.map((c) => c.name),
+      ["plan", "compact"],
+    );
+    assert.deepStrictEqual(undecidedOverlay.slashCommands[0], {
+      name: "plan",
+      description: "Toggle Plan Mode or submit a prompt in read-only Plan Mode",
+      input: { hint: "[on|off|<prompt>]" },
+    });
 
-    // Trusted workspace: exposes skills, slashCommands, and workspaceModels including local_ws/ws-coder.
+    // projectTrustPolicy: "never" preserves builtin /plan and /compact while filtering project-scoped commands.
+    const neverTrustOverlay = buildPikeWorkspaceOverlay(
+      machineProbe,
+      machineModels,
+      trustedWs,
+      decodePikeSettings({ projectTrustPolicy: "never" }),
+    );
+    assert.deepStrictEqual(
+      neverTrustOverlay.slashCommands.map((c) => c.name),
+      ["plan", "compact"],
+    );
+
+    // Trusted workspace: exposes skills, builtin + project slashCommands, and workspaceModels including local_ws/ws-coder.
     const trustedOverlay = buildPikeWorkspaceOverlay(
       machineProbe,
       machineModels,
@@ -186,7 +206,7 @@ describe("Pike probe schema & catalog mapping (real golden fixtures)", () => {
     );
     assert.deepStrictEqual(
       trustedOverlay.slashCommands.map((c) => c.name),
-      ["audit", "skill:repo-skill"],
+      ["plan", "compact", "audit", "skill:repo-skill"],
     );
     assert.isDefined(trustedOverlay.workspaceModels);
     assert.deepStrictEqual(
