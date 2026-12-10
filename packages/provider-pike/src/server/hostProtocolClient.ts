@@ -18,6 +18,7 @@ import {
   decodePikeInitializeData,
   decodePikeResumeRunData,
   decodePikeSetCachePolicyData,
+  decodePikeSetPlanModeData,
   decodePikeSetThinkingLevelData,
   decodePikeSubmitPromptData,
   decodePikeSwitchModelData,
@@ -120,6 +121,12 @@ export interface PikeHostProtocolClient {
     PikeHostProtocolError
   >;
   readonly setSessionName: (name: string) => Effect.Effect<void, PikeHostProtocolError>;
+  readonly setPlanMode: (
+    planMode: boolean,
+  ) => Effect.Effect<
+    { readonly planMode: boolean; readonly changed: boolean },
+    PikeHostProtocolError
+  >;
   // Execution policy, interaction resolution, and ephemeral MCP reconciliation commands:
   readonly setExecutionPolicy: (
     policy: PikeExecutionPolicySpecWire,
@@ -135,6 +142,8 @@ export interface PikeHostProtocolClient {
     readonly ok: boolean;
     readonly result?: Readonly<Record<string, unknown>>;
     readonly error?: string;
+    readonly awaitInteractionId?: string;
+    readonly timeoutMs?: number;
   }) => Effect.Effect<void, PikeHostProtocolError>;
   readonly close: Effect.Effect<void>;
 }
@@ -327,10 +336,42 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
       readonly deferred: Deferred.Deferred<unknown, PikeHostProtocolError>;
     }
   >();
+  const pendingHostResponses = new Map<
+    string,
+    {
+      readonly interactionId: string;
+      readonly deferred: Deferred.Deferred<void, PikeHostProtocolError>;
+    }
+  >();
+
+  const settleHostResponseWaiter = (input: {
+    readonly hostRequestId?: string;
+    readonly interactionId?: string;
+  }) => {
+    if (input.hostRequestId !== undefined) {
+      const direct = pendingHostResponses.get(input.hostRequestId);
+      if (direct !== undefined) {
+        pendingHostResponses.delete(input.hostRequestId);
+        Deferred.doneUnsafe(direct.deferred, Exit.void);
+      }
+    }
+    if (input.interactionId !== undefined) {
+      for (const [reqId, entry] of pendingHostResponses) {
+        if (entry.interactionId === input.interactionId) {
+          pendingHostResponses.delete(reqId);
+          Deferred.doneUnsafe(entry.deferred, Exit.void);
+        }
+      }
+    }
+  };
 
   const failAllPending = (error: PikeHostProtocolError) => {
     for (const [id, entry] of pendingRequests) {
       pendingRequests.delete(id);
+      Deferred.doneUnsafe(entry.deferred, Exit.fail(error));
+    }
+    for (const [id, entry] of pendingHostResponses) {
+      pendingHostResponses.delete(id);
       Deferred.doneUnsafe(entry.deferred, Exit.fail(error));
     }
     if (!hasInitialSnapshot) {
@@ -396,21 +437,41 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
         const id = frame.id;
         if (id === undefined) return;
         const pending = pendingRequests.get(id);
-        if (pending === undefined) return;
-        pendingRequests.delete(id);
-        if (frame.success) {
-          Deferred.doneUnsafe(pending.deferred, Exit.succeed(frame.data));
-        } else {
-          Deferred.doneUnsafe(
-            pending.deferred,
-            Exit.fail(
-              new PikeHostProtocolError({
-                command: frame.command,
-                detail: frame.error.slice(0, 500),
-                ...(frame.error_code !== undefined ? { errorCode: frame.error_code } : {}),
-              }),
-            ),
-          );
+        if (pending !== undefined) {
+          pendingRequests.delete(id);
+          if (frame.success) {
+            Deferred.doneUnsafe(pending.deferred, Exit.succeed(frame.data));
+          } else {
+            Deferred.doneUnsafe(
+              pending.deferred,
+              Exit.fail(
+                new PikeHostProtocolError({
+                  command: frame.command,
+                  detail: frame.error.slice(0, 500),
+                  ...(frame.error_code !== undefined ? { errorCode: frame.error_code } : {}),
+                }),
+              ),
+            );
+          }
+          return;
+        }
+        const pendingHostResp = pendingHostResponses.get(id);
+        if (pendingHostResp !== undefined) {
+          pendingHostResponses.delete(id);
+          if (frame.success) {
+            Deferred.doneUnsafe(pendingHostResp.deferred, Exit.void);
+          } else {
+            Deferred.doneUnsafe(
+              pendingHostResp.deferred,
+              Exit.fail(
+                new PikeHostProtocolError({
+                  command: frame.command,
+                  detail: frame.error.slice(0, 500),
+                  ...(frame.error_code !== undefined ? { errorCode: frame.error_code } : {}),
+                }),
+              ),
+            );
+          }
         }
         return;
       }
@@ -438,8 +499,18 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
           return;
         }
         lastRevision = frame.revision;
+        if (frame.patch.kind === "interaction_resolved") {
+          settleHostResponseWaiter({ interactionId: frame.patch.interaction_id });
+        }
         Queue.offerUnsafe(eventQueue, frame);
         return;
+      }
+
+      if (frame.type === "event" && frame.event === "interaction_cancelled") {
+        settleHostResponseWaiter({
+          hostRequestId: frame.request_id,
+          ...(frame.interaction_id !== undefined ? { interactionId: frame.interaction_id } : {}),
+        });
       }
 
       Queue.offerUnsafe(eventQueue, frame);
@@ -693,11 +764,19 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
       };
     }),
     setSessionName: (name) => sendRequest("set_session_name", { name }).pipe(Effect.asVoid),
+    setPlanMode: Effect.fn("PikeHostProtocol.setPlanMode")(function* (planMode: boolean) {
+      const raw = yield* sendRequest("set_plan_mode", { plan_mode: planMode });
+      const data = yield* decodeData("set_plan_mode", decodePikeSetPlanModeData, raw);
+      return {
+        planMode: data.plan_mode,
+        changed: data.changed,
+      };
+    }),
     setExecutionPolicy: (policy) => sendRequest("set_execution_policy", { policy }),
     reconcileMcpServers: (operations) =>
       sendRequest("reconcile_mcp_servers", { operations }).pipe(Effect.asVoid),
     resolveInteraction: (params) => sendRequest("resolve_interaction", params).pipe(Effect.asVoid),
-    sendHostResponse: (input) => {
+    sendHostResponse: Effect.fn("PikeHostProtocol.sendHostResponse")(function* (input) {
       const frame: Record<string, unknown> = {
         type: "host_response",
         id: input.id,
@@ -705,8 +784,52 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
       };
       if (input.result !== undefined) frame.result = input.result;
       if (input.error !== undefined) frame.error = input.error;
-      return transport.writeLine(encodeJsonLine(frame));
-    },
+      if (input.awaitInteractionId === undefined) {
+        yield* transport.writeLine(encodeJsonLine(frame));
+        return;
+      }
+      if (closedFlag) {
+        return yield* new PikeHostProtocolError({
+          command: "host_response",
+          detail: "Pike Host Protocol client is closed.",
+          errorCode: "io_error",
+        });
+      }
+      const timeoutMs = input.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+      const deferred = yield* Deferred.make<void, PikeHostProtocolError>();
+      pendingHostResponses.set(input.id, {
+        interactionId: input.awaitInteractionId,
+        deferred,
+      });
+      yield* transport.writeLine(encodeJsonLine(frame)).pipe(
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            pendingHostResponses.delete(input.id);
+            Deferred.doneUnsafe(deferred, Exit.fail(error));
+          }),
+        ),
+      );
+      yield* Deferred.await(deferred).pipe(
+        Effect.timeoutOrElse({
+          duration: timeoutMs,
+          orElse: () => {
+            pendingHostResponses.delete(input.id);
+            return Effect.fail(
+              new PikeHostProtocolError({
+                command: "host_response",
+                detail: `Timed out waiting for Pike host_response settlement after ${timeoutMs} ms.`,
+                errorCode: "timeout",
+              }),
+            );
+          },
+        }),
+        Effect.onInterrupt(() =>
+          Effect.sync(() => {
+            pendingHostResponses.delete(input.id);
+          }),
+        ),
+      );
+    }),
     close,
   } satisfies PikeHostProtocolClient;
 });

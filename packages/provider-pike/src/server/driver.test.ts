@@ -125,7 +125,12 @@ describe("PikeDriver", () => {
         assert.strictEqual(capabilities.turns.activeSteeringInterruptsTools, false);
         assert.strictEqual(capabilities.identity.nativeTurnIds, "strong");
         assert.strictEqual(capabilities.subagents.supportsSubagents, false);
-        assert.strictEqual(capabilities.planning.emitsPlanUpdated, false);
+        assert.strictEqual(capabilities.streaming.streamsPlanText, true);
+        assert.strictEqual(capabilities.planning.emitsPlanUpdated, true);
+        assert.strictEqual(capabilities.planning.emitsTodoList, true);
+        assert.strictEqual(capabilities.planning.emitsProposedPlan, true);
+        assert.strictEqual(capabilities.planning.planDeltasHaveItemIds, true);
+        assert.strictEqual(capabilities.planning.supportsStructuredQuestions, true);
         assert.strictEqual(capabilities.threads.canForkThread, false);
         assert.strictEqual(capabilities.threads.canRollbackThread, false);
         assert.strictEqual(capabilities.threads.canReadThreadSnapshot, false);
@@ -398,15 +403,22 @@ describe("PikeDriver", () => {
         assert.strictEqual(machine.models.length, 1);
         assert.strictEqual(machine.models[0]?.slug, "anth/claude-sonnet-4");
 
-        // First call -> undecided workspace (no workspaceModels)
+        // First call -> undecided workspace (no workspaceModels, builtin slashCommands only)
         const undecided = yield* instance.snapshotForCwd!("/tmp/golden-project");
         assert.strictEqual(undecided.workspaceModels, undefined);
         assert.deepStrictEqual(undecided.skills, []);
+        assert.deepStrictEqual(
+          undecided.slashCommands.map((cmd) => cmd.name),
+          ["plan", "compact"],
+        );
 
-        // Second call -> trusted workspace (skills, slashCommands, workspaceModels)
+        // Second call -> trusted workspace (skills, builtin + project slashCommands, workspaceModels)
         const trusted = yield* instance.snapshotForCwd!("/tmp/golden-project");
         assert.strictEqual(trusted.skills.length, 1);
-        assert.strictEqual(trusted.slashCommands.length, 2);
+        assert.deepStrictEqual(
+          trusted.slashCommands.map((cmd) => cmd.name),
+          ["plan", "compact", "audit", "skill:repo-skill"],
+        );
         assert.isDefined(trusted.workspaceModels);
         assert.deepStrictEqual(
           trusted.workspaceModels!.map((m) => m.slug),

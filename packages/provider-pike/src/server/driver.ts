@@ -263,6 +263,8 @@ export const PikeDriver: ProviderDriver<PikeSettings, PikeDriverEnv> = {
       settings: effectiveConfig,
       environment: processEnv,
       daemonSupervisor,
+      getNegotiatedCapabilities: () =>
+        Ref.get(lastProbeRef).pipe(Effect.map((probe) => probe?.capabilities)),
     });
 
     const refreshModels = Effect.fn("PikeDriver.refreshModels")(function* () {
