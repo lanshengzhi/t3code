@@ -15,7 +15,9 @@ import { codexAuthDeliveryUrl, readCodexAuthHandoff } from "@t3tools/shared/code
 import { receiveCodexAuthCallback, CodexAuthCallbackError } from "./CodexAuthCallback.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
-import { m } from "../i18n/messages.ts";
+import { applyLanguage, m } from "../i18n/messages.ts";
+import * as DesktopHomeOwner from "../backend/DesktopHomeOwner.ts";
+import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
 import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
 import { readPairingAppLink } from "@t3tools/shared/remote";
@@ -91,40 +93,17 @@ export const desktopClerkFrontendApiHostname = resolveDesktopClerkFrontendApiHos
 
 const INSTANCE_OWNER_FILE = "instance-owner.json";
 
+// Passed with the lock request so the running instance can tell a launch from another channel.
 const SingleInstanceMetadata = Schema.Struct({
   stageLabel: Schema.Literals(["Dev", "Beta", "Nightly"]),
   displayName: Schema.String,
 });
 const decodeSingleInstanceMetadata = Schema.decodeUnknownOption(SingleInstanceMetadata);
 
-const SingleInstanceOwner = Schema.Struct({
-  pid: Schema.Int,
-  stageLabel: Schema.Literals(["Dev", "Beta", "Nightly"]),
-  displayName: Schema.String,
-  appVersion: Schema.String,
-});
+const SingleInstanceOwner = Schema.Struct({ ...SingleInstanceMetadata.fields, pid: Schema.Int });
 const SingleInstanceOwnerJson = Schema.fromJsonString(SingleInstanceOwner);
 const decodeSingleInstanceOwner = Schema.decodeUnknownOption(SingleInstanceOwnerJson);
 const encodeSingleInstanceOwner = Schema.encodeUnknownOption(SingleInstanceOwnerJson);
-
-const LegacyServerRuntimeOwner = Schema.Struct({
-  pid: Schema.Int,
-  serviceManaged: Schema.optional(Schema.Boolean),
-  serverVersion: Schema.optional(Schema.String),
-});
-const decodeLegacyServerRuntimeOwner = Schema.decodeUnknownOption(
-  Schema.fromJsonString(LegacyServerRuntimeOwner),
-);
-
-const isProcessAlive = (pid: number): boolean => {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error instanceof Error && "code" in error && error.code === "EPERM";
-  }
-};
 
 const hasForwardedLaunchLink = (argv: readonly string[], isDevelopment: boolean): boolean => {
   const expectedOrigin = `${ElectronProtocol.getDesktopScheme(isDevelopment)}://app`;
@@ -142,63 +121,44 @@ const hasForwardedLaunchLink = (argv: readonly string[], isDevelopment: boolean)
 
 const readRunningInstanceOwner = Effect.fn("desktop.clerk.readRunningInstanceOwner")(function* (
   userDataPath: string,
-  environment: Pick<DesktopEnvironment.DesktopEnvironment["Service"], "isDevelopment" | "stateDir">,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const ownerRaw = yield* fileSystem
     .readFileString(path.join(userDataPath, INSTANCE_OWNER_FILE))
     .pipe(Effect.option);
   const recordedOwner = Option.flatMap(ownerRaw, decodeSingleInstanceOwner).pipe(
-    Option.filter((owner) => isProcessAlive(owner.pid)),
+    Option.filter((owner) => DesktopHomeOwner.isProcessAlive(owner.pid)),
   );
   if (Option.isSome(recordedOwner)) {
-    return Option.some({
-      stageLabel: recordedOwner.value.stageLabel,
-      displayName: recordedOwner.value.displayName,
-    });
+    const { stageLabel, displayName } = recordedOwner.value;
+    return Option.some({ stageLabel, displayName });
   }
 
-  // Older builds do not write instance-owner.json; their local server still records its version.
-  const serverRaw = yield* fileSystem
-    .readFileString(path.join(environment.stateDir, "server-runtime.json"))
-    .pipe(Effect.option);
-  return Option.flatMap(serverRaw, decodeLegacyServerRuntimeOwner).pipe(
-    Option.filter(
-      (owner) =>
-        owner.serviceManaged !== true &&
-        isProcessAlive(owner.pid) &&
-        typeof owner.serverVersion === "string" &&
-        owner.serverVersion.trim().length > 0,
-    ),
-    Option.map((owner) => {
-      const branding = DesktopEnvironment.resolveDesktopAppBranding({
-        isDevelopment: environment.isDevelopment,
-        appVersion: owner.serverVersion!,
-      });
-      return {
-        stageLabel: branding.stageLabel,
-        displayName: branding.displayName,
-      };
-    }),
-  );
+  // Older builds do not write instance-owner.json; their bundled server still records its version.
+  const server = yield* DesktopHomeOwner.readLiveHomeOwner();
+  return Option.flatMap(server, ({ serviceManaged, serverVersion }) => {
+    if (serviceManaged === true || !serverVersion?.trim()) return Option.none();
+    const { stageLabel, displayName } = DesktopEnvironment.resolveDesktopAppBranding({
+      isDevelopment: environment.isDevelopment,
+      appVersion: serverVersion,
+    });
+    return Option.some({ stageLabel, displayName });
+  });
 });
 
 const acquireInstanceOwnerRecord = Effect.fn("desktop.clerk.acquireInstanceOwnerRecord")(function* (
   userDataPath: string,
-  environment: Pick<
-    DesktopEnvironment.DesktopEnvironment["Service"],
-    "branding" | "displayName" | "appVersion"
-  >,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const ownerPath = path.join(userDataPath, INSTANCE_OWNER_FILE);
   const encoded = encodeSingleInstanceOwner({
     pid: process.pid,
     stageLabel: environment.branding.stageLabel,
     displayName: environment.displayName,
-    appVersion: environment.appVersion,
   });
   if (Option.isNone(encoded)) return;
   yield* Effect.acquireRelease(
@@ -208,7 +168,7 @@ const acquireInstanceOwnerRecord = Effect.fn("desktop.clerk.acquireInstanceOwner
     () =>
       fileSystem.readFileString(ownerPath).pipe(
         Effect.option,
-        Effect.map((raw) => Option.flatMap(raw, decodeSingleInstanceOwner)),
+        Effect.map(Option.flatMap(decodeSingleInstanceOwner)),
         Effect.flatMap((owner) =>
           Option.isSome(owner) && owner.value.pid === process.pid
             ? fileSystem.remove(ownerPath, { force: true }).pipe(Effect.ignore)
@@ -235,6 +195,7 @@ export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const electronApp = yield* ElectronApp.ElectronApp;
   const electronDialog = yield* ElectronDialog.ElectronDialog;
+  const clientSettings = yield* DesktopClientSettings.DesktopClientSettings;
   const shell = yield* ElectronShell.ElectronShell;
   const path = yield* Path.Path;
 
@@ -250,26 +211,30 @@ export const make = Effect.gen(function* () {
     }))
   ) {
     const args = yield* HostProcess.Arguments;
-    if (!hasForwardedLaunchLink(args, environment.isDevelopment)) {
-      const runningOwner = yield* readRunningInstanceOwner(userDataPath, environment);
-      if (
-        Option.isSome(runningOwner) &&
-        runningOwner.value.stageLabel !== environment.branding.stageLabel
-      ) {
-        const runningApp = runningOwner.value.displayName;
-        const requestedApp = environment.displayName;
-        yield* electronDialog.showErrorBox(
-          m(msg`${{ runningApp }} is already running`),
-          m(
-            msg`${{ requestedApp }} shares this profile with ${{ runningApp }}. Quit ${{ runningApp }} first, then open ${{ requestedApp }}.`,
-          ),
-        );
-      }
+    const runningOwner = hasForwardedLaunchLink(args, environment.isDevelopment)
+      ? Option.none()
+      : yield* readRunningInstanceOwner(userDataPath);
+    if (
+      Option.isSome(runningOwner) &&
+      runningOwner.value.stageLabel !== environment.branding.stageLabel
+    ) {
+      // Before ready, Linux prints an error box to stderr instead of showing it.
+      yield* electronApp.whenReady.pipe(Effect.ignore);
+      const saved = yield* clientSettings.get.pipe(Effect.orElseSucceed(() => Option.none()));
+      if (Option.isSome(saved)) yield* applyLanguage(saved.value.language);
+      const runningApp = runningOwner.value.displayName;
+      const requestedApp = environment.displayName;
+      yield* electronDialog.showErrorBox(
+        m(msg`${{ runningApp }} is already running`),
+        m(
+          msg`${{ requestedApp }} shares this profile with ${{ runningApp }}. Quit ${{ runningApp }} first, then open ${{ requestedApp }}.`,
+        ),
+      );
     }
     yield* electronApp.quit;
     return yield* Effect.interrupt;
   }
-  yield* acquireInstanceOwnerRecord(userDataPath, environment);
+  yield* acquireInstanceOwnerRecord(userDataPath);
   // Chromium opens these caches at the first event-loop turn, before ready.
   yield* DesktopUserData.clearStaleGpuCaches({
     userDataPath,

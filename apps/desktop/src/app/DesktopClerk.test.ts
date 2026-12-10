@@ -42,6 +42,7 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
+import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as DesktopClerk from "./DesktopClerk.ts";
 import * as DesktopWebLinks from "./DesktopWebLinks.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -98,6 +99,9 @@ const layerDesktopClerk = (
         events.push("requestSingleInstanceLock");
         return requestSingleInstanceLockMock(additionalData);
       }),
+    whenReady: Effect.sync(() => {
+      events.push("whenReady");
+    }),
     quit: Effect.sync(() => {
       events.push("quit");
     }),
@@ -130,6 +134,7 @@ const layerDesktopClerk = (
         Layer.succeed(ElectronApp.ElectronApp, electronApp),
         Layer.succeed(ElectronDialog.ElectronDialog, electronDialog),
         Layer.succeed(ElectronShell.ElectronShell, shell),
+        DesktopClientSettings.layerTest(),
         fileSystemLayer,
       ),
     ),
@@ -388,6 +393,7 @@ describe("DesktopClerk", () => {
         assert.deepEqual(events, [
           `setPath:userData:${NodePath.join(appDataDir, "t3code-v2")}`,
           "requestSingleInstanceLock",
+          "whenReady",
           "showErrorBox:T3 Code (Beta) is already running",
           "quit",
         ]);
