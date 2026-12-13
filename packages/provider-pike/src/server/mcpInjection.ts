@@ -183,7 +183,7 @@ function buildPikeHostInstructions(
 }
 
 function buildPikeHostSystemSuffix(
-  runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
 ): string {
   // Keep session-static (omit dynamic model/effort) so in-session message KV caching stays monotonic.
   return buildRuntimeInstructions({
@@ -237,7 +237,7 @@ export interface PikeMcpSessionBundle {
 
 export function buildPikeMcpSessionBundle(input: {
   readonly threadId: ThreadId;
-  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
   readonly mcpConfig: McpProviderSessionConfig | undefined;
 }): PikeMcpSessionBundle {
   const explicitMcpServers = buildPikeExplicitMcpServers(input.mcpConfig);

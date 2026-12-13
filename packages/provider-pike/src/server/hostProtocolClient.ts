@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - 1:1 AF_UNIX Host Protocol client over Node net.Socket.
 import * as NodeNet from "node:net";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";

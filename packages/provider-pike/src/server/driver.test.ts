@@ -1,8 +1,9 @@
-// @effect-diagnostics nodeBuiltinImport:off - tests spawn fake CLIs, temp Unix sockets, and read checked-in golden fixtures.
+// oxlint-disable effecttsgo/node-builtin-import -- tests spawn fake CLIs, temp Unix sockets, and read checked-in golden fixtures.
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts";
@@ -34,7 +35,7 @@ function readFixture(name: string): string {
 const makeTestLayer = (options?: TestProviderHost.TestProviderHostOptions) =>
   Layer.mergeAll(
     NodeServices.layer,
-    IdAllocator.layer,
+    IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
     McpProviderSessions.layer,
     TestProviderHost.layer(options).pipe(Layer.provide(NodeServices.layer)),
   );

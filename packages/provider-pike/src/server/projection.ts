@@ -269,7 +269,7 @@ export interface ActivePikeTurnContext {
   readonly runId: RunId;
   readonly runOrdinal: number;
   readonly providerTurnOrdinal: number;
-  readonly attemptId: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"];
+  readonly attemptId: ProviderAdapter.ProviderAdapterTurnInput["attemptId"];
   readonly rootNodeId: NodeId;
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly startedAt: DateTime.Utc;
@@ -350,14 +350,14 @@ export interface PikeProjectorHooks {
 
 export class PikeTurnProjector {
   readonly state: PikeProjectionState;
-  private readonly driver: ProviderAdapter.ProviderAdapterV2["Service"]["driver"];
+  private readonly driver: ProviderAdapter.ProviderAdapter["Service"]["driver"];
   private readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   private readonly threadId: ThreadId;
   private readonly initialResources: PikeReadResourcesWire;
   private readonly hooks: PikeProjectorHooks;
 
   constructor(input: {
-    readonly driver: ProviderAdapter.ProviderAdapterV2["Service"]["driver"];
+    readonly driver: ProviderAdapter.ProviderAdapter["Service"]["driver"];
     readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
     readonly threadId: ThreadId;
     readonly initialSnapshot: PikeReadModelSnapshotWire;
@@ -399,7 +399,7 @@ export class PikeTurnProjector {
     };
   }
 
-  emitInitialNotices(now: DateTime.Utc): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  emitInitialNotices(now: DateTime.Utc): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     return this.emitTrustNoticeIfNeeded(this.state.cwd, this.initialResources, now);
   }
 
@@ -407,7 +407,7 @@ export class PikeTurnProjector {
     cwd: string,
     resources: PikeReadResourcesWire,
     now: DateTime.Utc,
-  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const notice = formatUndecidedProjectTrustNotice(cwd, resources);
     if (notice === undefined || this.state.emittedTrustNoticeKeys.has(notice.key)) {
       return [];
@@ -541,7 +541,7 @@ export class PikeTurnProjector {
       | "ownT3ApprovalMessage"
     >;
     readonly now: DateTime.Utc;
-  }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  }): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const existingRequestId = this.state.requestIdByInteractionId.get(input.interactionId);
     if (existingRequestId !== undefined) {
       const existing = this.state.pendingInteractionsByRequestId.get(existingRequestId);
@@ -669,7 +669,7 @@ export class PikeTurnProjector {
     readonly mcpElicitationPayload?: PikeMcpElicitationPayloadWire;
     readonly ownT3ApprovalMessage?: string;
     readonly now: DateTime.Utc;
-  }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  }): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     return this.registerOpenedInteraction({
       requestId: input.requestId,
       providerSessionId: input.providerSessionId,
@@ -733,7 +733,7 @@ export class PikeTurnProjector {
     readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
     readonly structuredQuestionPayload: PikeStructuredQuestionPayloadWire;
     readonly now: DateTime.Utc;
-  }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  }): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     return this.registerOpenedInteraction({
       requestId: input.requestId,
       providerSessionId: input.providerSessionId,
@@ -782,11 +782,11 @@ export class PikeTurnProjector {
   resolveInteractionLocally(
     requestId: RuntimeRequestId,
     input: Pick<
-      ProviderAdapter.ProviderAdapterV2RuntimeRequestResponseInput,
+      ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput,
       "decision" | "feedback" | "answers"
     >,
     now: DateTime.Utc,
-  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const pending = this.state.pendingInteractionsByRequestId.get(String(requestId));
     if (pending === undefined) return [];
     this.deletePendingInteraction(pending);
@@ -867,7 +867,7 @@ export class PikeTurnProjector {
     readonly interactionId?: string;
     readonly status: "cancelled" | "expired";
     readonly now: DateTime.Utc;
-  }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  }): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const requestKey =
       (input.interactionId !== undefined
         ? this.state.requestIdByInteractionId.get(input.interactionId)
@@ -885,9 +885,9 @@ export class PikeTurnProjector {
   settleAllPendingInteractions(
     status: "cancelled" | "expired",
     now: DateTime.Utc,
-  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     if (this.state.pendingInteractionsByRequestId.size === 0) return [];
-    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
     for (const pending of Array.from(this.state.pendingInteractionsByRequestId.values())) {
       this.deletePendingInteraction(pending);
       events.push(...this.buildSettledInteractionEvents(pending, status, now));
@@ -900,7 +900,7 @@ export class PikeTurnProjector {
     status: "resolved" | "cancelled" | "expired",
     now: DateTime.Utc,
     answers?: Readonly<Record<string, unknown>>,
-  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const itemStatus = status === "resolved" ? ("completed" as const) : ("cancelled" as const);
     return [
       {
@@ -934,7 +934,7 @@ export class PikeTurnProjector {
 
   beginTurn(input: {
     readonly turnInput: Pick<
-      ProviderAdapter.ProviderAdapterV2TurnInput,
+      ProviderAdapter.ProviderAdapterTurnInput,
       | "threadId"
       | "runId"
       | "runOrdinal"
@@ -946,7 +946,7 @@ export class PikeTurnProjector {
     readonly nativeTurnId: string | undefined;
     readonly now: DateTime.Utc;
     readonly manualCompaction?: boolean;
-  }): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  }): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const resolvedNativeId =
       input.nativeTurnId && input.nativeTurnId.trim().length > 0 ? input.nativeTurnId.trim() : null;
     const providerTurnId = this.idAllocator.derive.providerTurn({
@@ -997,7 +997,7 @@ export class PikeTurnProjector {
       latestBilledUsage: undefined,
     };
 
-    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
     if (resolvedNativeId !== null) {
       events.push({
         type: "provider_turn.updated",
@@ -1011,7 +1011,7 @@ export class PikeTurnProjector {
 
   confirmTurnNativeId(
     nativeTurnId: string | undefined,
-  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const turn = this.state.activeTurn;
     const trimmed = nativeTurnId?.trim();
     if (turn === null || !trimmed || turn.nativeTurnId === trimmed) {
@@ -1038,7 +1038,7 @@ export class PikeTurnProjector {
     }
   }
 
-  completeImmediateTurn(now: DateTime.Utc): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  completeImmediateTurn(now: DateTime.Utc): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const turn = this.state.activeTurn;
     if (turn === null) return [];
     this.state.activeTurn = null;
@@ -1048,7 +1048,7 @@ export class PikeTurnProjector {
       status: "completed",
       completedAt: now,
     };
-    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [
+    const events: Array<ProviderAdapter.ProviderAdapterEvent> = [
       {
         type: "provider_turn.updated",
         driver: this.driver,
@@ -1088,7 +1088,7 @@ export class PikeTurnProjector {
     readonly messageId: MessageId;
     readonly text: string;
     readonly runId: RunId;
-  }): ProviderAdapter.ProviderAdapterV2Event | undefined {
+  }): ProviderAdapter.ProviderAdapterEvent | undefined {
     const turn = this.state.activeTurn;
     if (turn === null) return undefined;
     turn.pendingSteers.push({
@@ -1124,7 +1124,7 @@ export class PikeTurnProjector {
   applySnapshot(
     snapshot: PikeReadModelSnapshotWire,
     now: DateTime.Utc,
-  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     if (snapshot.has_committed_genesis && !this.state.hasCommittedGenesis) {
       this.state.hasCommittedGenesis = true;
       this.hooks.onGenesisCommitted?.();
@@ -1142,7 +1142,7 @@ export class PikeTurnProjector {
     for (const tid of snapshot.retained_turn_ids ?? []) {
       if (tid.trim().length > 0) this.state.retainedTurnIds.add(tid.trim());
     }
-    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [
+    const events: Array<ProviderAdapter.ProviderAdapterEvent> = [
       ...this.emitTrustNoticeIfNeeded(snapshot.cwd || this.state.cwd, snapshot.resources, now),
     ];
     if (snapshot.context_occupancy !== undefined) {
@@ -1154,7 +1154,7 @@ export class PikeTurnProjector {
   applyPatch(
     patch: PikeReadModelPatchWire,
     now: DateTime.Utc,
-  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     switch (patch.kind) {
       case "session_settings_changed": {
         if (patch.model !== undefined && patch.model.trim().length > 0) {
@@ -1194,7 +1194,7 @@ export class PikeTurnProjector {
       case "assistant_reasoning_delta": {
         const turn = this.state.activeTurn;
         if (turn === null || patch.text.length === 0) return [];
-        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         if (turn.activeReasoning === null) {
           const nativeItemId = `${turn.nativeTurnId ?? turn.providerTurn.id}:reasoning:${turn.stepIndex}`;
           const itemId = this.idAllocator.derive.turnItemFromProviderItem({
@@ -1230,7 +1230,7 @@ export class PikeTurnProjector {
       case "assistant_text_delta": {
         const turn = this.state.activeTurn;
         if (turn === null || patch.text.length === 0) return [];
-        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         if (turn.activeReasoning !== null) {
           events.push(
             this.makeNodeEvent(
@@ -1311,7 +1311,7 @@ export class PikeTurnProjector {
           return [];
         }
         let state = turn.tools.get(toolCallId);
-        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         if (state === undefined) {
           const itemId = this.idAllocator.derive.turnItemFromProviderItem({
             driver: this.driver,
@@ -1365,7 +1365,7 @@ export class PikeTurnProjector {
           return [];
         }
         let state = turn.tools.get(toolCallId);
-        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         if (state === undefined) {
           const itemId = this.idAllocator.derive.turnItemFromProviderItem({
             driver: this.driver,
@@ -1489,7 +1489,7 @@ export class PikeTurnProjector {
       }
 
       case "record_appended": {
-        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         const record = patch.record;
         if (record.type === "session_genesis") {
           if (!this.state.hasCommittedGenesis) {
@@ -1926,7 +1926,7 @@ export class PikeTurnProjector {
         const beforeTokenCount = NonNegativeInt.make(nonNegativeInt(patch.before_tokens));
         const afterTokenCount = NonNegativeInt.make(nonNegativeInt(patch.after_tokens));
 
-        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [
+        const events: Array<ProviderAdapter.ProviderAdapterEvent> = [
           this.makeNodeEvent(
             turn,
             compaction.nodeId,
@@ -2056,7 +2056,7 @@ export class PikeTurnProjector {
     occInput: PikeContextOccupancyWire | undefined,
     turnTelemetry: PikeTurnTelemetryWire | undefined,
     now: DateTime.Utc,
-  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const occ = occInput ?? turnTelemetry?.context_occupancy;
     const billed = turnTelemetry?.billed_usage;
     if (occ === undefined && billed === undefined) return [];
@@ -2072,7 +2072,7 @@ export class PikeTurnProjector {
       );
     }
 
-    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
     const turn = this.state.activeTurn;
     if (turn !== null) {
       if (occ !== undefined) {
@@ -2160,8 +2160,8 @@ export class PikeTurnProjector {
     turn: ActivePikeTurnContext,
     itemStatus: "completed" | "interrupted" | "failed" | "cancelled",
     now: DateTime.Utc,
-  ): Array<ProviderAdapter.ProviderAdapterV2Event> {
-    const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+  ): Array<ProviderAdapter.ProviderAdapterEvent> {
+    const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
     if (turn.activeCompaction !== null) {
       const compaction = turn.activeCompaction;
       turn.activeCompaction = null;
@@ -2317,7 +2317,7 @@ export class PikeTurnProjector {
   private finishTurn(
     patch: Extract<PikeReadModelPatchWire, { kind: "run_finished" }>,
     now: DateTime.Utc,
-  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const turn = this.state.activeTurn;
     if (turn === null) return [];
     this.state.activeTurn = null;
@@ -2412,7 +2412,7 @@ export class PikeTurnProjector {
   settleOnTransportFailure(
     detail: string,
     now: DateTime.Utc,
-  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> {
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
     const turn = this.state.activeTurn;
     if (turn === null) return this.settleAllPendingInteractions("expired", now);
     this.state.activeTurn = null;
@@ -2456,7 +2456,7 @@ export class PikeTurnProjector {
     nativeItemId: string,
     startedAt: DateTime.Utc,
     completedAt: DateTime.Utc | null,
-  ): ProviderAdapter.ProviderAdapterV2Event {
+  ): ProviderAdapter.ProviderAdapterEvent {
     return {
       type: "node.updated",
       driver: this.driver,
@@ -2487,7 +2487,7 @@ export class PikeTurnProjector {
     streaming: boolean,
     updatedAt: DateTime.Utc,
     completedAt: DateTime.Utc | null,
-  ): ProviderAdapter.ProviderAdapterV2Event {
+  ): ProviderAdapter.ProviderAdapterEvent {
     return {
       type: "turn_item.updated",
       driver: this.driver,
@@ -2518,7 +2518,7 @@ export class PikeTurnProjector {
     assistant: NonNullable<ActivePikeTurnContext["activeAssistant"]>,
     streaming: boolean,
     updatedAt: DateTime.Utc,
-  ): ProviderAdapter.ProviderAdapterV2Event {
+  ): ProviderAdapter.ProviderAdapterEvent {
     const message: OrchestrationV2ConversationMessage = {
       id: assistant.messageId,
       threadId: turn.threadId,
@@ -2547,7 +2547,7 @@ export class PikeTurnProjector {
     streaming: boolean,
     updatedAt: DateTime.Utc,
     completedAt: DateTime.Utc | null,
-  ): ProviderAdapter.ProviderAdapterV2Event {
+  ): ProviderAdapter.ProviderAdapterEvent {
     return {
       type: "turn_item.updated",
       driver: this.driver,
@@ -2581,7 +2581,7 @@ export class PikeTurnProjector {
     updatedAt: DateTime.Utc,
     completedAt: DateTime.Utc | null,
     record?: PikeConversationRecordWire,
-  ): ProviderAdapter.ProviderAdapterV2Event {
+  ): ProviderAdapter.ProviderAdapterEvent {
     const base = {
       id: tool.itemId,
       threadId: turn.threadId,
@@ -2849,7 +2849,7 @@ export function projectPikeThreadSnapshot(input: {
   readonly driver: ProviderDriverKind;
   readonly existingRequestIdByInteractionId?: ReadonlyMap<string, string>;
   readonly now: DateTime.Utc;
-}): ProviderAdapter.ProviderAdapterV2ThreadSnapshot {
+}): ProviderAdapter.ProviderAdapterThreadSnapshot {
   const threadId = input.providerThread.appThreadId ?? input.fallbackThreadId;
   const decodedRecords: Array<PikeConversationRecordWire> = [];
   for (const raw of input.snapshot.records) {

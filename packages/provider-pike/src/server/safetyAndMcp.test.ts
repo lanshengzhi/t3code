@@ -1,8 +1,9 @@
-// @effect-diagnostics nodeBuiltinImport:off - tests replay checked-in golden transcripts over temp AF_UNIX sockets.
+// oxlint-disable effecttsgo/node-builtin-import -- tests replay checked-in golden transcripts over temp AF_UNIX sockets.
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -59,7 +60,7 @@ const SESSION_ID = ProviderSessionId.make("provider-session-pike-safety-1");
 const makeTestLayer = (options?: TestProviderHost.TestProviderHostOptions) =>
   Layer.mergeAll(
     NodeServices.layer,
-    IdAllocator.layer,
+    IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
     McpProviderSessions.layer,
     TestProviderHost.layer(options).pipe(Layer.provide(NodeServices.layer)),
   );
@@ -169,8 +170,8 @@ function makeTurnInput(input: {
   readonly runOrdinal: number;
   readonly prompt: string;
   readonly modelSelection: ModelSelection;
-  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
-}): ProviderAdapter.ProviderAdapterV2TurnInput {
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
+}): ProviderAdapter.ProviderAdapterTurnInput {
   return {
     appThread: input.appThread,
     threadId: THREAD_ID,
@@ -193,10 +194,10 @@ function makeTurnInput(input: {
 }
 
 function collectUntilTerminal(
-  eventQueue: Queue.Dequeue<ProviderAdapter.ProviderAdapterV2Event>,
-): Effect.Effect<ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>> {
+  eventQueue: Queue.Dequeue<ProviderAdapter.ProviderAdapterEvent>,
+): Effect.Effect<ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>> {
   return Effect.gen(function* () {
-    const collected: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    const collected: Array<ProviderAdapter.ProviderAdapterEvent> = [];
     for (;;) {
       const event = yield* Queue.take(eventQueue);
       collected.push(event);
@@ -352,7 +353,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "mock/mock-golden",
         };
-        const initialPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const initialPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "approval-required",
           interactionMode: "default",
           cwd: workspace,
@@ -372,7 +373,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           runtimePolicy: initialPolicy,
         });
 
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const drainFiber = yield* runtime.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -408,7 +409,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         });
 
         // Turn 1: hot-switch mid-session to auto-accept-edits
-        const autoAcceptPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const autoAcceptPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "auto-accept-edits",
           interactionMode: "default",
           cwd: workspace,
@@ -441,7 +442,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         yield* collectUntilTerminal(eventQueue);
 
         // Turn 3: hot-switch to full-access
-        const fullAccessPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const fullAccessPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: workspace,
@@ -459,7 +460,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         yield* collectUntilTerminal(eventQueue);
 
         // Turn 4: unsupported "auto" mode -> must fail-closed to approval_required (never elevate!)
-        const unsupportedAutoPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const unsupportedAutoPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "auto",
           interactionMode: "default",
           cwd: workspace,
@@ -477,7 +478,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         yield* collectUntilTerminal(eventQueue);
 
         // Turn 5: maxRuntimeMode ceiling clamps full-access -> auto-accept-edits
-        const clampedPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const clampedPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           maxRuntimeMode: "auto-accept-edits",
           interactionMode: "default",
@@ -706,12 +707,12 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "mock/mock-golden",
         };
-        const fullAccessPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const fullAccessPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: workspace,
         });
-        const approvalPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const approvalPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "approval-required",
           interactionMode: "default",
           cwd: workspace,
@@ -724,7 +725,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           runtimePolicy: fullAccessPolicy,
         });
 
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const drainFiber = yield* runtime.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -739,7 +740,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         const appThread = makeAppThread(workspace, selection, "approval-required");
 
         const waitForPendingRequest = (
-          collected: Array<ProviderAdapter.ProviderAdapterV2Event>,
+          collected: Array<ProviderAdapter.ProviderAdapterEvent>,
         ): Effect.Effect<OrchestrationV2RuntimeRequest> =>
           Effect.gen(function* () {
             for (;;) {
@@ -752,7 +753,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           });
 
         // Turn 1: switches policy to approval-required, runs 2 bash approvals + 1 MCP elicitation
-        const turn1Events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const turn1Events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         yield* runtime.startTurn(
           makeTurnInput({
             appThread,
@@ -808,7 +809,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         assert.strictEqual(new Set(pendingIds1).size, 3);
 
         // Turn 2: bash approval hr_4 -> interruptTurn -> interaction_cancelled settles cleanly
-        const turn2Events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const turn2Events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         yield* runtime.startTurn(
           makeTurnInput({
             appThread,
@@ -949,7 +950,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "mock/mock-golden",
         };
-        const policy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const policy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "approval-required",
           interactionMode: "default",
           cwd: workspace,
@@ -962,7 +963,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           runtimePolicy: policy,
         });
 
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const drainFiber = yield* runtime.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -991,7 +992,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
             let approvalItem:
               | Extract<
                   Extract<
-                    ProviderAdapter.ProviderAdapterV2Event,
+                    ProviderAdapter.ProviderAdapterEvent,
                     { type: "turn_item.updated" }
                   >["turnItem"],
                   { type: "approval_request" }
@@ -1390,7 +1391,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "mock/mock-golden",
         };
-        const policy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const policy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: workspace,
@@ -1403,7 +1404,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           runtimePolicy: policy,
         });
 
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const drainFiber = yield* runtime.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -1743,7 +1744,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "mock/mock-golden",
         };
-        const policy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const policy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: workspace,
@@ -1756,7 +1757,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           runtimePolicy: policy,
         });
 
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const drainFiber = yield* runtime.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -2106,7 +2107,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "mock/mock-golden",
         };
-        const policy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const policy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: workspace,
@@ -2128,7 +2129,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           modelSelection: selection,
           runtimePolicy: policy,
         });
-        const eq1 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eq1 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const df1 = yield* respectRuntime.events.pipe(
           Stream.runForEach((event) => Queue.offer(eq1, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -2210,7 +2211,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           modelSelection: selection,
           runtimePolicy: policy,
         });
-        const eq2 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eq2 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const df2 = yield* alwaysRuntime.events.pipe(
           Stream.runForEach((event) => Queue.offer(eq2, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -2256,7 +2257,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           modelSelection: selection,
           runtimePolicy: policy,
         });
-        const eq3 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eq3 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         const df3 = yield* neverRuntime.events.pipe(
           Stream.runForEach((event) => Queue.offer(eq3, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -2296,7 +2297,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
   );
 
   it("scopes allow_in_plan_mode per-tool on t3-code mcp_server_rules while denying mutating tools and preserving M1 wire JSON shape when unset/false", () => {
-    const policy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+    const policy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
       runtimeMode: "full-access",
       interactionMode: "default",
       cwd: "/tmp/ws",
@@ -2343,7 +2344,7 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
       },
     );
 
-    const approvalPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+    const approvalPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
       runtimeMode: "approval-required",
       interactionMode: "default",
       cwd: "/tmp/ws",

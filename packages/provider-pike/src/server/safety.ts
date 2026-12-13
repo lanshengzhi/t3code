@@ -113,7 +113,7 @@ export function buildToolPolicyRule(
 }
 
 export function buildPikeExecutionPolicySpec(
-  runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
   cwdOverride?: string,
   options?: {
     readonly allowPlanModeExemptions?: boolean;
@@ -289,7 +289,7 @@ export function mapPikeStructuredQuestionsToUserInput(
 
 export function buildStructuredQuestionHostResult(
   payload: PikeStructuredQuestionPayloadWire,
-  input: Pick<ProviderAdapter.ProviderAdapterV2RuntimeRequestResponseInput, "decision" | "answers">,
+  input: Pick<ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput, "decision" | "answers">,
 ): Record<string, unknown> {
   if (input.decision === "cancel" || input.answers === undefined) {
     return { outcome: "cancelled" };
@@ -474,10 +474,7 @@ export function describeMcpElicitationOptions(): ReadonlyArray<ProviderApprovalO
 
 export function buildToolApprovalHostResult(
   payload: PikeToolApprovalPayloadWire,
-  input: Pick<
-    ProviderAdapter.ProviderAdapterV2RuntimeRequestResponseInput,
-    "decision" | "feedback"
-  >,
+  input: Pick<ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput, "decision" | "feedback">,
 ): Record<string, unknown> {
   const decision: ProviderApprovalDecision = input.decision ?? "cancel";
   switch (decision) {
@@ -543,7 +540,7 @@ function coerceAnswerValue(
 
 export function buildMcpElicitationHostResult(
   payload: PikeMcpElicitationPayloadWire,
-  input: Pick<ProviderAdapter.ProviderAdapterV2RuntimeRequestResponseInput, "decision" | "answers">,
+  input: Pick<ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput, "decision" | "answers">,
 ): Record<string, unknown> {
   const decision: ProviderApprovalDecision = input.decision ?? "cancel";
   if (decision === "decline") {
