@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - supervises the instance-scoped Pike Resident Daemon process and private AF_UNIX socket.
+// oxlint-disable effecttsgo/node-builtin-import -- supervises the instance-scoped Pike Resident Daemon process and private AF_UNIX socket.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";

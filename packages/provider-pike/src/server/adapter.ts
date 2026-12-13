@@ -1,4 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- deterministic SHA-256 handoff idempotency key for inject_history.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- deterministic SHA-256 handoff idempotency key for inject_history.
 import * as NodeCrypto from "node:crypto";
 import {
   ProviderDriverKind,
@@ -440,7 +440,7 @@ export type PikeAdapterV2DriverEnv =
 export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
   options: MakePikeAdapterV2Options,
 ): Effect.fn.Return<
-  ProviderAdapter.ProviderAdapterV2["Service"],
+  ProviderAdapter.ProviderAdapter["Service"],
   never,
   PikeAdapterV2DriverEnv | Scope.Scope
 > {
@@ -607,8 +607,8 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
       let negotiatedCapabilities = new Set<string>(handshake.capabilities);
 
       const eventsQueue = yield* Queue.unbounded<
-        ProviderAdapter.ProviderAdapterV2Event,
-        Cause.Done | ProviderAdapter.ProviderAdapterV2Error
+        ProviderAdapter.ProviderAdapterEvent,
+        Cause.Done | ProviderAdapter.ProviderAdapterError
       >();
 
       const genesisEntry: LiveSessionGenesisEntry = {
@@ -649,11 +649,11 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         options.mcpAuthRefreshTimeoutMs ?? DEFAULT_MCP_AUTH_REFRESH_TIMEOUT_MS;
       const runtimeScope = yield* Effect.scope;
 
-      const emitEvent = (event: ProviderAdapter.ProviderAdapterV2Event): Effect.Effect<void> =>
+      const emitEvent = (event: ProviderAdapter.ProviderAdapterEvent): Effect.Effect<void> =>
         Queue.offer(eventsQueue, event).pipe(Effect.asVoid, Effect.ignore);
 
       const emitEvents = (
-        events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+        events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
       ): Effect.Effect<void> => Effect.forEach(events, emitEvent, { discard: true });
 
       const executeDeferredModelSwitch = Effect.fn("PikeAdapterV2.executeDeferredModelSwitch")(
@@ -1240,7 +1240,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
       };
 
       const syncExecutionPolicy = Effect.fn("PikeAdapterV2.syncExecutionPolicy")(function* (
-        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+        runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
       ) {
         currentRuntimePolicy = runtimePolicy;
         const targetPolicy = buildPikeExecutionPolicySpec(runtimePolicy, currentCwd);
@@ -1262,7 +1262,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
       });
 
       const syncPlanMode = Effect.fn("PikeAdapterV2.syncPlanMode")(function* (
-        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+        runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
       ) {
         const nextMode = runtimePolicy.interactionMode;
         if (nextMode === lastObservedInteractionMode) {
@@ -1308,7 +1308,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         function* (
           targetCwd: string,
           selection: ModelSelection,
-          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+          runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
           overrideResumeLocator?: string,
         ) {
           yield* cancelAllAuthRefreshes;
@@ -1364,7 +1364,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
 
       const makeTurnStartError = (
         input: Pick<
-          ProviderAdapter.ProviderAdapterV2TurnInput,
+          ProviderAdapter.ProviderAdapterTurnInput,
           "threadId" | "providerThread" | "runId"
         >,
         cause: unknown,
@@ -1383,7 +1383,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
 
       const syncPreTurnState = Effect.fn("PikeAdapterV2.syncPreTurnState")(function* (
         input: Pick<
-          ProviderAdapter.ProviderAdapterV2TurnInput,
+          ProviderAdapter.ProviderAdapterTurnInput,
           "threadId" | "providerThread" | "runId" | "runtimePolicy"
         > & { readonly modelSelection?: ModelSelection },
       ) {
@@ -2038,7 +2038,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           }
           return forkedThread;
         }),
-      } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      } satisfies ProviderAdapter.ProviderAdapterSessionRuntime;
     }),
-  } satisfies ProviderAdapter.ProviderAdapterV2["Service"];
+  } satisfies ProviderAdapter.ProviderAdapter["Service"];
 });

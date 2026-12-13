@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - tests read checked-in golden fixtures and bind temp Unix sockets.
+// oxlint-disable effecttsgo/node-builtin-import -- tests read checked-in golden fixtures and bind temp Unix sockets.
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";

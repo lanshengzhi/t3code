@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - shared AF_UNIX JSONL control RPC helper for Pike daemon communication.
 import * as NodeNet from "node:net";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

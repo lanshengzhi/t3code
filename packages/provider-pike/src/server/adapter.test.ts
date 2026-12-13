@@ -1,8 +1,9 @@
-// @effect-diagnostics nodeBuiltinImport:off - tests replay checked-in golden transcripts over temp AF_UNIX sockets.
+// oxlint-disable effecttsgo/node-builtin-import -- tests replay checked-in golden transcripts over temp AF_UNIX sockets.
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -53,7 +54,7 @@ const SESSION_ID = ProviderSessionId.make("provider-session-pike-1");
 const makeTestLayer = (options?: TestProviderHost.TestProviderHostOptions) =>
   Layer.mergeAll(
     NodeServices.layer,
-    IdAllocator.layer,
+    IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
     McpProviderSessions.layer,
     TestProviderHost.layer(options).pipe(Layer.provide(NodeServices.layer)),
   );
@@ -284,7 +285,7 @@ function makeTurnInput(input: {
   readonly prompt: string;
   readonly modelSelection: ModelSelection;
   readonly cwd: string;
-}): ProviderAdapter.ProviderAdapterV2TurnInput {
+}): ProviderAdapter.ProviderAdapterTurnInput {
   return {
     appThread: input.appThread,
     threadId: THREAD_ID,
@@ -302,7 +303,7 @@ function makeTurnInput(input: {
       creationSource: "web",
     },
     modelSelection: input.modelSelection,
-    runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+    runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy.make({
       runtimeMode: "full-access",
       interactionMode: "default",
       cwd: input.cwd,
@@ -311,10 +312,10 @@ function makeTurnInput(input: {
 }
 
 function collectUntilTerminal(
-  eventQueue: Queue.Dequeue<ProviderAdapter.ProviderAdapterV2Event>,
-): Effect.Effect<ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>> {
+  eventQueue: Queue.Dequeue<ProviderAdapter.ProviderAdapterEvent>,
+): Effect.Effect<ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>> {
   return Effect.gen(function* () {
-    const collected: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+    const collected: Array<ProviderAdapter.ProviderAdapterEvent> = [];
     for (;;) {
       const event = yield* Queue.take(eventQueue);
       collected.push(event);
@@ -362,7 +363,7 @@ describe("PikeAdapterV2", () => {
             { id: "cacheRetention", value: "long" },
           ],
         };
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
@@ -376,7 +377,7 @@ describe("PikeAdapterV2", () => {
         });
 
         // Pipe session events into a queue for deterministic inspection
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* session.events.pipe(
           Stream.runForEach((ev) => Queue.offer(eventQueue, ev).pipe(Effect.asVoid)),
           Effect.forkScoped,
@@ -430,7 +431,7 @@ describe("PikeAdapterV2", () => {
           (
             e,
           ): e is Extract<
-            ProviderAdapter.ProviderAdapterV2Event,
+            ProviderAdapter.ProviderAdapterEvent,
             { type: "provider_turn.updated" }
           > => e.type === "provider_turn.updated",
         );
@@ -450,10 +451,8 @@ describe("PikeAdapterV2", () => {
           .filter(
             (
               e,
-            ): e is Extract<
-              ProviderAdapter.ProviderAdapterV2Event,
-              { type: "turn_item.updated" }
-            > => e.type === "turn_item.updated" && e.turnItem.type === "dynamic_tool",
+            ): e is Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn_item.updated" }> =>
+              e.type === "turn_item.updated" && e.turnItem.type === "dynamic_tool",
           )
           .map((e) => e.turnItem);
         assert.isAtLeast(toolItems.length, 2);
@@ -466,9 +465,7 @@ describe("PikeAdapterV2", () => {
         // Final assistant message
         const assistantMessages = events
           .filter(
-            (
-              e,
-            ): e is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "message.updated" }> =>
+            (e): e is Extract<ProviderAdapter.ProviderAdapterEvent, { type: "message.updated" }> =>
               e.type === "message.updated" && e.message.role === "assistant",
           )
           .map((e) => e.message);
@@ -510,7 +507,7 @@ describe("PikeAdapterV2", () => {
           (
             e,
           ): e is Extract<
-            ProviderAdapter.ProviderAdapterV2Event,
+            ProviderAdapter.ProviderAdapterEvent,
             { type: "provider_thread.updated" }
           > => e.type === "provider_thread.updated" && e.providerThread.contextUsage !== null,
         );
@@ -576,7 +573,7 @@ describe("PikeAdapterV2", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "anth/claude-golden",
         };
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
@@ -588,7 +585,7 @@ describe("PikeAdapterV2", () => {
           runtimePolicy,
         });
 
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* session.events.pipe(
           Stream.runForEach((ev) => Queue.offer(eventQueue, ev).pipe(Effect.asVoid)),
           Effect.forkScoped,
@@ -660,7 +657,7 @@ describe("PikeAdapterV2", () => {
         );
 
         // Drain events until bash command_execution starts running
-        const turn2PreSteer: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const turn2PreSteer: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         let turn2Id: typeof turn1Id | undefined;
         for (;;) {
           const ev = yield* Queue.take(eventQueue);
@@ -698,7 +695,7 @@ describe("PikeAdapterV2", () => {
 
         // Steer lifecycle: pending -> completed
         const steerEvents = turn2All.filter(
-          (e): e is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "steer.updated" }> =>
+          (e): e is Extract<ProviderAdapter.ProviderAdapterEvent, { type: "steer.updated" }> =>
             e.type === "steer.updated" && e.messageId === steerMessageId,
         );
         assert.isTrue(steerEvents.some((e) => e.status === "pending"));
@@ -708,18 +705,14 @@ describe("PikeAdapterV2", () => {
         const cmdDeltas = turn2All.filter(
           (
             e,
-          ): e is Extract<
-            ProviderAdapter.ProviderAdapterV2Event,
-            { type: "command_output.delta" }
-          > => e.type === "command_output.delta",
+          ): e is Extract<ProviderAdapter.ProviderAdapterEvent, { type: "command_output.delta" }> =>
+            e.type === "command_output.delta",
         );
         assert.isTrue(cmdDeltas.some((d) => d.chunk.includes("tool-ok")));
 
         // Command execution settled with exitCode 0
         const settledBash = turn2All.find(
-          (
-            e,
-          ): e is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn_item.updated" }> =>
+          (e): e is Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn_item.updated" }> =>
             e.type === "turn_item.updated" &&
             e.turnItem.type === "command_execution" &&
             e.turnItem.status === "completed",
@@ -749,16 +742,14 @@ describe("PikeAdapterV2", () => {
           (
             e,
           ): e is Extract<
-            ProviderAdapter.ProviderAdapterV2Event,
+            ProviderAdapter.ProviderAdapterEvent,
             { type: "provider_turn.updated" }
           > => e.type === "provider_turn.updated",
         );
         assert.strictEqual(turn3Update?.providerTurn.nativeTurnRef?.nativeId, "turn_3");
         const turn3FinalMsg = turn3Events
           .filter(
-            (
-              e,
-            ): e is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "message.updated" }> =>
+            (e): e is Extract<ProviderAdapter.ProviderAdapterEvent, { type: "message.updated" }> =>
               e.type === "message.updated" && e.message.role === "assistant",
           )
           .at(-1);
@@ -965,7 +956,7 @@ describe("PikeAdapterV2", () => {
             { id: "cacheRetention", value: "short" },
           ],
         };
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
@@ -986,7 +977,7 @@ describe("PikeAdapterV2", () => {
         });
         assert.isAtLeast(maxConcurrentConnections, 2);
 
-        const q1 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const q1 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* session1.events.pipe(
           Stream.runForEach((ev) => Queue.offer(q1, ev).pipe(Effect.asVoid)),
           Effect.forkScoped,
@@ -1047,7 +1038,7 @@ describe("PikeAdapterV2", () => {
         yield* session1.resumeThread({
           providerThread: thread1,
           threadId: THREAD_ID,
-          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy.make({
             runtimeMode: "full-access",
             interactionMode: "default",
             cwd: otherDir,
@@ -1147,7 +1138,7 @@ describe("PikeAdapterV2", () => {
             threadId: THREAD_ID,
             providerSessionId: SESSION_ID,
             modelSelection: { instanceId: PIKE_INSTANCE_ID, model: "anth/claude-golden" },
-            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy.make({
               runtimeMode: "full-access",
               interactionMode: "default",
               cwd: tempDir,
@@ -1287,7 +1278,7 @@ describe("PikeAdapterV2", () => {
         instanceId: PIKE_INSTANCE_ID,
         model: "anth/claude-golden",
       };
-      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
         runtimeMode: "full-access",
         interactionMode: "default",
         cwd: tempDir,
@@ -1299,7 +1290,7 @@ describe("PikeAdapterV2", () => {
         runtimePolicy,
       });
 
-      const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
       const pumpFiber = yield* session.events.pipe(
         Stream.runForEach((ev) => Queue.offer(eventQueue, ev).pipe(Effect.asVoid)),
         Effect.ignore,
@@ -1337,7 +1328,7 @@ describe("PikeAdapterV2", () => {
       const afterDrop = yield* collectUntilTerminal(eventQueue);
       // Open bash tool must be settled before turn.terminal
       const settledTool = afterDrop.find(
-        (e): e is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn_item.updated" }> =>
+        (e): e is Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn_item.updated" }> =>
           e.type === "turn_item.updated" &&
           e.turnItem.type === "command_execution" &&
           e.turnItem.status !== "running",
@@ -1461,7 +1452,7 @@ describe("PikeAdapterV2", () => {
           environment: {},
         });
 
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
@@ -1647,7 +1638,7 @@ describe("PikeAdapterV2", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "magpie/codex/gpt-6-luna",
         };
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
@@ -1659,7 +1650,7 @@ describe("PikeAdapterV2", () => {
           runtimePolicy,
         });
 
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* Stream.runForEach(session.events, (event) => Queue.offer(eventQueue, event)).pipe(
           Effect.forkScoped,
         );
@@ -1857,7 +1848,7 @@ describe("PikeAdapterV2", () => {
         instanceId: PIKE_INSTANCE_ID,
         model: "anth/claude-golden",
       };
-      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
         runtimeMode: "full-access",
         interactionMode: "default",
         cwd: tempDir,
@@ -1868,7 +1859,7 @@ describe("PikeAdapterV2", () => {
         modelSelection: selection,
         runtimePolicy,
       });
-      const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
       yield* Stream.runForEach(session.events, (event) => Queue.offer(eventQueue, event)).pipe(
         Effect.forkScoped,
       );
@@ -2091,7 +2082,7 @@ describe("PikeAdapterV2", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "anth/claude-golden",
         };
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
@@ -2102,7 +2093,7 @@ describe("PikeAdapterV2", () => {
           modelSelection: selection,
           runtimePolicy,
         });
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* Stream.runForEach(session.events, (event) => Queue.offer(eventQueue, event)).pipe(
           Effect.forkScoped,
         );
@@ -2140,7 +2131,7 @@ describe("PikeAdapterV2", () => {
         });
         yield* session.startTurn(turn2Input);
         // Wait for the coalesced early text delta before steering.
-        const seenBeforeSteer: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const seenBeforeSteer: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         while (true) {
           const ev = yield* Queue.take(eventQueue);
           seenBeforeSteer.push(ev);
@@ -2283,7 +2274,7 @@ describe("PikeAdapterV2", () => {
           environment: {},
         });
         const caps = yield* adapter.getCapabilities();
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
@@ -2552,7 +2543,7 @@ describe("PikeAdapterV2", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "anth/claude-opus-4",
         };
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
@@ -2563,7 +2554,7 @@ describe("PikeAdapterV2", () => {
           modelSelection: selA,
           runtimePolicy,
         });
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* Stream.runForEach(session.events, (event) => Queue.offer(eventQueue, event)).pipe(
           Effect.forkScoped,
         );
@@ -2700,12 +2691,12 @@ describe("PikeAdapterV2", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "mock/mock-golden",
         };
-        const defaultPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const defaultPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
         });
-        const planPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const planPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "plan",
           cwd: tempDir,
@@ -2763,7 +2754,7 @@ describe("PikeAdapterV2", () => {
           true,
         );
 
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* session.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -2792,7 +2783,7 @@ describe("PikeAdapterV2", () => {
         });
 
         // Wait for mandatory bash tool_approval in Plan Mode and approve it
-        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         for (;;) {
           const ev = yield* Queue.take(eventQueue);
           events.push(ev);
@@ -2860,7 +2851,7 @@ describe("PikeAdapterV2", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "mock/mock-golden",
         };
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
@@ -2873,7 +2864,7 @@ describe("PikeAdapterV2", () => {
           runtimePolicy,
         });
 
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* session.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -2899,9 +2890,9 @@ describe("PikeAdapterV2", () => {
           }),
         );
 
-        const turn1Events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const turn1Events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         let sqRequestId:
-          | ProviderAdapter.ProviderAdapterV2RuntimeRequestResponseInput["requestId"]
+          | ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput["requestId"]
           | undefined;
         let sawUserInputItem = false;
         for (;;) {
@@ -3027,7 +3018,7 @@ describe("PikeAdapterV2", () => {
           }),
         );
 
-        const turn2Events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const turn2Events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         for (;;) {
           const ev = yield* Queue.take(eventQueue);
           turn2Events.push(ev);
@@ -3265,12 +3256,12 @@ describe("PikeAdapterV2", () => {
           instanceId: PIKE_INSTANCE_ID,
           model: "mock/mock-golden",
         };
-        const defaultPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const defaultPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "default",
           cwd: tempDir,
         });
-        const planPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        const planPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
           runtimeMode: "full-access",
           interactionMode: "plan",
           cwd: tempDir,
@@ -3315,7 +3306,7 @@ describe("PikeAdapterV2", () => {
           modelSelection: selection,
           runtimePolicy: planPolicy,
         });
-        const m2Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const m2Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* m2Session.events.pipe(
           Stream.runForEach((event) => Queue.offer(m2Events, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -3383,7 +3374,7 @@ describe("PikeAdapterV2", () => {
           }),
           runtimePolicy: defaultPolicy,
         });
-        const discEvents: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const discEvents: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         for (;;) {
           const ev = yield* Queue.take(m2Events);
           discEvents.push(ev);
@@ -3526,7 +3517,7 @@ describe("PikeAdapterV2", () => {
           modelSelection: selection,
           runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
         });
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* session.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -3660,7 +3651,7 @@ describe("PikeAdapterV2", () => {
           modelSelection: selection,
           runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
         });
-        const eventQueue2 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue2 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* session2.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue2, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -3761,7 +3752,7 @@ describe("PikeAdapterV2", () => {
             cwd: tempDir,
           },
         });
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* session.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -3867,7 +3858,7 @@ describe("PikeAdapterV2", () => {
 
         const forkedThreadId = ThreadId.make("thread-pike-forked-1");
         let forkedThread: OrchestrationV2ProviderThread | undefined;
-        const turn2Events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const turn2Events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         for (;;) {
           const ev = yield* Queue.take(eventQueue);
           turn2Events.push(ev);
@@ -3955,7 +3946,7 @@ describe("PikeAdapterV2", () => {
           modelSelection: selection,
           runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
         });
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* session.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -4543,7 +4534,7 @@ describe("PikeAdapterV2", () => {
           modelSelection: selection,
           runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
         });
-        const m2Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const m2Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* m2Session.events.pipe(
           Stream.runForEach((event) => Queue.offer(m2Events, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -4826,7 +4817,7 @@ describe("PikeAdapterV2", () => {
           modelSelection: selection,
           runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
         });
-        const eventsQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventsQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* session.events.pipe(
           Stream.runForEach((event) => Queue.offer(eventsQueue, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -5060,7 +5051,7 @@ describe("PikeAdapterV2", () => {
           modelSelection: selection,
           runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
         });
-        const m2Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const m2Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* m2Session.events.pipe(
           Stream.runForEach((event) => Queue.offer(m2Events, event).pipe(Effect.asVoid)),
           Effect.ignore,
@@ -5239,7 +5230,7 @@ describe("PikeAdapterV2", () => {
           modelSelection: selection,
           runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: tempDir },
         });
-        const m1Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const m1Events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
         yield* m1Session.events.pipe(
           Stream.runForEach((event) => Queue.offer(m1Events, event).pipe(Effect.asVoid)),
           Effect.ignore,

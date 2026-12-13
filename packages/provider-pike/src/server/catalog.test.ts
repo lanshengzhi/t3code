@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - reads checked-in golden fixtures synchronously in tests.
+// oxlint-disable effecttsgo/node-builtin-import -- reads checked-in golden fixtures synchronously in tests.
 import * as NodeFS from "node:fs";
 import * as NodeURL from "node:url";
 import { assert, describe, it } from "@effect/vitest";
