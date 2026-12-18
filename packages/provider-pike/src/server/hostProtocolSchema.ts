@@ -1,6 +1,10 @@
 import * as Schema from "effect/Schema";
 
-import { PIKE_SUPPORTED_PROTOCOL_VERSION } from "./probeSchema.ts";
+import {
+  PIKE_SUPPORTED_PROTOCOL_VERSION,
+  PikeProbeSkillWire,
+  PikeProbeSlashCommandWire,
+} from "./probeSchema.ts";
 
 export const PIKE_HOST_PROTOCOL_VERSION = PIKE_SUPPORTED_PROTOCOL_VERSION;
 
@@ -70,9 +74,8 @@ export const PikeQueuedPromptWire = Schema.Struct({
   id: Schema.Number,
   delivery: Schema.Literals(["steer", "follow_up"]),
   text: Schema.String,
-  synthetic: Schema.Boolean,
-  synthetic_kind: Schema.optional(Schema.String),
-  image_count: Schema.Number,
+  attachment_count: Schema.Number,
+  invoked_skills: Schema.optional(Schema.Array(Schema.String)),
 });
 export type PikeQueuedPromptWire = typeof PikeQueuedPromptWire.Type;
 
@@ -94,68 +97,6 @@ export const PikeMcpServerSnapshotWire = Schema.Struct({
 });
 export type PikeMcpServerSnapshotWire = typeof PikeMcpServerSnapshotWire.Type;
 
-export const PikeTodoListItemWire = Schema.Struct({
-  id: Schema.optional(Schema.String),
-  text: Schema.String,
-  status: Schema.Literals(["pending", "in_progress", "completed"]),
-});
-export type PikeTodoListItemWire = typeof PikeTodoListItemWire.Type;
-
-export const PikeTodoListWire = Schema.Struct({
-  explanation: Schema.optional(Schema.String),
-  items: Schema.Array(PikeTodoListItemWire),
-});
-export type PikeTodoListWire = typeof PikeTodoListWire.Type;
-
-export const PikeProposedPlanWire = Schema.Struct({
-  plan_id: Schema.String,
-  title: Schema.optional(Schema.String),
-  plan_markdown: Schema.String,
-  streaming: Schema.Boolean,
-});
-export type PikeProposedPlanWire = typeof PikeProposedPlanWire.Type;
-
-export const PikeStructuredQuestionOptionWire = Schema.Struct({
-  label: Schema.String,
-  description: Schema.String,
-  value: Schema.optional(Schema.String),
-  preview: Schema.optional(Schema.String),
-});
-export type PikeStructuredQuestionOptionWire = typeof PikeStructuredQuestionOptionWire.Type;
-
-export const PikeStructuredQuestionWire = Schema.Struct({
-  id: Schema.String,
-  header: Schema.String,
-  question: Schema.String,
-  options: Schema.optional(Schema.Array(PikeStructuredQuestionOptionWire)),
-  multi_select: Schema.optional(Schema.Boolean),
-  min_selections: Schema.optional(Schema.Number),
-  allow_custom_answer: Schema.optional(Schema.Boolean),
-  initial_answer: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
-  required: Schema.optional(Schema.Boolean),
-});
-export type PikeStructuredQuestionWire = typeof PikeStructuredQuestionWire.Type;
-
-export const PikeStructuredQuestionPayloadWire = Schema.Struct({
-  tool_call_id: Schema.optional(Schema.String),
-  questions: Schema.Array(PikeStructuredQuestionWire),
-});
-export type PikeStructuredQuestionPayloadWire = typeof PikeStructuredQuestionPayloadWire.Type;
-
-export const PikeStructuredQuestionAnswerWire = Schema.Struct({
-  question_id: Schema.String,
-  selected_values: Schema.Array(Schema.String),
-  custom_text: Schema.optional(Schema.String),
-});
-export type PikeStructuredQuestionAnswerWire = typeof PikeStructuredQuestionAnswerWire.Type;
-
-export const PikeStructuredQuestionResolutionWire = Schema.Struct({
-  kind: Schema.optional(Schema.Literal("structured_question")),
-  outcome: Schema.Literals(["answered", "cancelled"]),
-  answers: Schema.optional(Schema.Array(PikeStructuredQuestionAnswerWire)),
-});
-export type PikeStructuredQuestionResolutionWire = typeof PikeStructuredQuestionResolutionWire.Type;
-
 export const PikeContextHandoffMessageWire = Schema.Struct({
   role: Schema.Literals(["user", "assistant"]),
   text: Schema.String,
@@ -168,10 +109,11 @@ export const PikeReadResourcesWire = Schema.Struct({
   project_trust_state: Schema.String,
   has_trust_requiring_resources: Schema.Boolean,
   detected_local_resources: Schema.Array(Schema.String),
-  enable_skill_commands: Schema.Boolean,
   reload_generation: Schema.Number,
-  skills: Schema.Array(Schema.Unknown),
+  skills: Schema.Array(PikeProbeSkillWire),
+  disabled_skills: Schema.optional(Schema.Array(Schema.String)),
   prompt_templates: Schema.Array(Schema.Unknown),
+  slash_commands: Schema.optional(Schema.Array(PikeProbeSlashCommandWire)),
   diagnostics: Schema.Array(Schema.Unknown),
 });
 export type PikeReadResourcesWire = typeof PikeReadResourcesWire.Type;
@@ -194,7 +136,6 @@ export const PikeReadModelSnapshotWire = Schema.Struct({
   follow_up_mode: Schema.String,
   auto_compaction_enabled: Schema.Boolean,
   auto_retry_enabled: Schema.Boolean,
-  plan_mode: Schema.optional(Schema.Boolean),
   persisted: Schema.Boolean,
   status: Schema.Literals(["idle", "running", "closed"]),
   active_cursor: Schema.String,
@@ -214,7 +155,6 @@ export const PikeReadModelSnapshotWire = Schema.Struct({
   streaming_reasoning: Schema.String,
   streaming_tool_calls: Schema.Array(PikeStreamingToolCallWire),
   active_tools: Schema.Array(PikeActiveToolWire),
-  active_background_jobs: Schema.Array(Schema.Unknown),
   execution_policy: Schema.Record(Schema.String, Schema.Unknown),
   pending_interactions: Schema.Array(Schema.Unknown),
   recovery: Schema.Record(Schema.String, Schema.Unknown),
@@ -229,10 +169,7 @@ export const PikeReadModelSnapshotWire = Schema.Struct({
   last_mcp_status: Schema.optional(Schema.String),
   context_occupancy: Schema.optional(PikeContextOccupancyWire),
   turn_telemetry: Schema.optional(PikeTurnTelemetryWire),
-  todo_list: Schema.optional(Schema.NullOr(PikeTodoListWire)),
-  proposed_plan: Schema.optional(Schema.NullOr(PikeProposedPlanWire)),
   turn_settled: Schema.Boolean,
-  quiescent: Schema.Boolean,
 });
 export type PikeReadModelSnapshotWire = typeof PikeReadModelSnapshotWire.Type;
 
@@ -286,7 +223,6 @@ export type PikeConversationRecordWire = typeof PikeConversationRecordWire.Type;
 const PromptAdmittedPatch = Schema.Struct({
   kind: Schema.Literal("prompt_admitted"),
   prompt: Schema.String,
-  synthetic: Schema.Boolean,
   turn_id: Schema.String,
 });
 
@@ -416,9 +352,6 @@ const InteractionResolvedPatch = Schema.Struct({
 const ResourcesReloadedPatch = Schema.Struct({
   kind: Schema.Literal("resources_reloaded"),
   resources: PikeReadResourcesWire,
-  thinking_level: Schema.optional(Schema.String),
-  cache_retention: Schema.optional(Schema.String),
-  prompt_cache_scope: Schema.optional(Schema.String),
 });
 
 const SessionReplacedPatch = Schema.Struct({
@@ -434,34 +367,6 @@ const SessionReplacedPatch = Schema.Struct({
 
 const SessionClosedPatch = Schema.Struct({
   kind: Schema.Literal("session_closed"),
-});
-
-const PlanModeChangedPatch = Schema.Struct({
-  kind: Schema.Literal("plan_mode_changed"),
-  plan_mode: Schema.Boolean,
-});
-
-const TodoListUpdatedPatch = Schema.Struct({
-  kind: Schema.Literal("todo_list_updated"),
-  explanation: Schema.optional(Schema.String),
-  items: Schema.Array(PikeTodoListItemWire),
-});
-
-const ProposedPlanDeltaPatch = Schema.Struct({
-  kind: Schema.Literal("proposed_plan_delta"),
-  plan_id: Schema.String,
-  title: Schema.optional(Schema.String),
-  markdown_delta: Schema.String,
-  plan_markdown: Schema.String,
-  streaming: Schema.Literal(true),
-});
-
-const ProposedPlanCommittedPatch = Schema.Struct({
-  kind: Schema.Literal("proposed_plan_committed"),
-  plan_id: Schema.String,
-  title: Schema.optional(Schema.String),
-  plan_markdown: Schema.String,
-  streaming: Schema.Literal(false),
 });
 
 const CompactionTriggerWire = Schema.Literals(["manual", "proactive", "reactive"]);
@@ -495,17 +400,12 @@ const BranchSwitchedPatch = Schema.Struct({
   provider: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String),
   thinking_level: Schema.optional(Schema.String),
-  plan_mode: Schema.optional(Schema.Boolean),
-  todo_list: Schema.optional(Schema.NullOr(PikeTodoListWire)),
-  proposed_plan: Schema.optional(Schema.NullOr(PikeProposedPlanWire)),
   compaction_count: Schema.optional(Schema.Number),
 });
 
-// Forward-compatible catch-all for M3–M4 and legacy patches (e.g. background jobs, retry countdown).
+// Forward-compatible catch-all for auxiliary patches (e.g. user bash, retry countdown, history hydration).
 const OtherReadModelPatch = Schema.Struct({
   kind: Schema.Literals([
-    "background_job_started",
-    "background_job_finished",
     "user_bash_output_delta",
     "user_bash_finished",
     "recovery_retry_scheduled",
@@ -540,10 +440,6 @@ export const PikeReadModelPatchWire = Schema.Union([
   ResourcesReloadedPatch,
   SessionReplacedPatch,
   SessionClosedPatch,
-  PlanModeChangedPatch,
-  TodoListUpdatedPatch,
-  ProposedPlanDeltaPatch,
-  ProposedPlanCommittedPatch,
   CompactionStartedPatch,
   CompactionCompletedPatch,
   BranchSwitchedPatch,
@@ -698,11 +594,10 @@ export const PikeSetCachePolicyDataWire = Schema.Struct({
 });
 export type PikeSetCachePolicyDataWire = typeof PikeSetCachePolicyDataWire.Type;
 
-export const PikeSetPlanModeDataWire = Schema.Struct({
-  plan_mode: Schema.Boolean,
-  changed: Schema.Boolean,
+export const PikeSetDisabledSkillsDataWire = Schema.Struct({
+  disabled_skills: Schema.Array(Schema.String),
 });
-export type PikeSetPlanModeDataWire = typeof PikeSetPlanModeDataWire.Type;
+export type PikeSetDisabledSkillsDataWire = typeof PikeSetDisabledSkillsDataWire.Type;
 
 export const PikeSwitchBranchDataWire = Schema.Struct({
   active_cursor: Schema.String,
@@ -745,11 +640,72 @@ export const PikeGetSnapshotDataWire = Schema.Struct({
 });
 export type PikeGetSnapshotDataWire = typeof PikeGetSnapshotDataWire.Type;
 
+export const PikeGenerateUsageWire = Schema.Struct({
+  input: Schema.Number,
+  output: Schema.Number,
+  cache_read: Schema.Number,
+  cache_write: Schema.Number,
+  total_tokens: Schema.Number,
+});
+export type PikeGenerateUsageWire = typeof PikeGenerateUsageWire.Type;
+
+export const PikeGenerateTextResponseWire = Schema.Struct({
+  text: Schema.String,
+  json: Schema.optional(Schema.Unknown),
+  provider: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.String),
+  response_model: Schema.optional(Schema.String),
+  usage: Schema.optional(PikeGenerateUsageWire),
+  warnings: Schema.optional(Schema.Array(Schema.String)),
+});
+export type PikeGenerateTextResponseWire = typeof PikeGenerateTextResponseWire.Type;
+
+export const PikeGenerateErrorWire = Schema.Struct({
+  code: Schema.String,
+  http_status: Schema.optional(Schema.Number),
+  message: Schema.String,
+});
+export type PikeGenerateErrorWire = typeof PikeGenerateErrorWire.Type;
+
+export interface PikeAttachmentInputWire {
+  readonly path?: string;
+  readonly data?: string;
+  readonly mime_type?: string;
+  readonly filename?: string;
+}
+
+export interface PikeGenerateOutputSchemaWire {
+  readonly name?: string;
+  readonly json_schema?: unknown;
+  readonly schema?: unknown;
+  readonly strict?: boolean;
+}
+
+export interface PikeGenerateInvestigateWire {
+  readonly cwd: string;
+  readonly extra_read_roots?: ReadonlyArray<string>;
+  readonly max_turns?: number;
+  readonly timeout_ms?: number;
+}
+
+export interface PikeGenerateTextRequestWire {
+  readonly model?: string;
+  readonly thinking?: string;
+  readonly system_prompt?: string;
+  readonly prompt: string;
+  readonly attachments?: ReadonlyArray<PikeAttachmentInputWire>;
+  readonly output_schema?: PikeGenerateOutputSchemaWire;
+  readonly max_tokens?: number;
+  readonly temperature?: number;
+  readonly timeout_ms?: number;
+  readonly investigate?: PikeGenerateInvestigateWire;
+  readonly offline?: boolean;
+}
+
 // Outbound SessionSpec, execution policy, and ephemeral MCP wire interfaces (strictly snake_case)
 export interface PikeMcpServerPolicyRuleWire {
   readonly read_only?: string;
   readonly mutating?: string;
-  readonly allow_in_plan_mode?: boolean;
   readonly tool_rules?: Readonly<Record<string, PikeToolPolicyRuleWire>>;
 }
 
@@ -757,7 +713,6 @@ export type PikeToolPolicyRuleWire =
   | string
   | {
       readonly disposition?: string;
-      readonly allow_in_plan_mode?: boolean;
     };
 
 export interface PikeExecutionPolicySpecWire {
@@ -771,9 +726,12 @@ export interface PikeExecutionPolicySpecWire {
   readonly mcp_mutating?: string;
   readonly other_dynamic?: string;
   readonly extra_roots?: ReadonlyArray<string>;
+  readonly extra_read_roots?: ReadonlyArray<string>;
   readonly mcp_server_rules?: Readonly<Record<string, PikeMcpServerPolicyRuleWire>>;
   readonly tool_rules?: Readonly<Record<string, PikeToolPolicyRuleWire>>;
 }
+
+export type PikeMcpToolExposureWire = "deferred" | "direct" | "codemode" | "hidden";
 
 export interface PikeMcpServerSpecWire {
   readonly name: string;
@@ -784,8 +742,8 @@ export interface PikeMcpServerSpecWire {
   readonly env?: Readonly<Record<string, string>>;
   readonly cwd?: string;
   readonly enabled?: boolean;
-  readonly exposure?: "deferred" | "direct" | "hidden";
-  readonly tool_exposure?: Readonly<Record<string, "deferred" | "direct" | "hidden">>;
+  readonly exposure?: PikeMcpToolExposureWire;
+  readonly tool_exposure?: Readonly<Record<string, PikeMcpToolExposureWire>>;
   readonly description?: string;
   readonly initialize_timeout_ms?: number;
   readonly request_timeout_ms?: number;
@@ -816,8 +774,6 @@ export interface PikeSessionSpecWire {
   readonly cache_retention?: string;
   readonly prompt_cache_scope?: string;
   readonly codemode?: string;
-  readonly plan_mode?: boolean;
-  readonly background_tasks?: boolean;
   readonly offline?: boolean;
   readonly execution_policy?: PikeExecutionPolicySpecWire;
   readonly allow_interactions?: boolean;
@@ -843,15 +799,18 @@ export const decodePikeSetThinkingLevelData = Schema.decodeUnknownSync(
   PikeSetThinkingLevelDataWire,
 );
 export const decodePikeSetCachePolicyData = Schema.decodeUnknownSync(PikeSetCachePolicyDataWire);
-export const decodePikeSetPlanModeData = Schema.decodeUnknownSync(PikeSetPlanModeDataWire);
+export const decodePikeSetDisabledSkillsData = Schema.decodeUnknownSync(
+  PikeSetDisabledSkillsDataWire,
+);
 export const decodePikeSwitchBranchData = Schema.decodeUnknownSync(PikeSwitchBranchDataWire);
 export const decodePikeForkSessionData = Schema.decodeUnknownSync(PikeForkSessionDataWire);
 export const decodePikeInjectHistoryData = Schema.decodeUnknownSync(PikeInjectHistoryDataWire);
 export const decodePikeCompactSessionData = Schema.decodeUnknownSync(PikeCompactSessionDataWire);
 export const decodePikeGetSnapshotData = Schema.decodeUnknownSync(PikeGetSnapshotDataWire);
-export const decodePikeStructuredQuestionResolution = Schema.decodeUnknownOption(
-  PikeStructuredQuestionResolutionWire,
+export const decodePikeGenerateTextResponse = Schema.decodeUnknownSync(
+  PikeGenerateTextResponseWire,
 );
+export const decodePikeGenerateErrorOption = Schema.decodeUnknownOption(PikeGenerateErrorWire);
 
 export interface PikeForkSessionParamsInput {
   readonly sourceLocator?: string;

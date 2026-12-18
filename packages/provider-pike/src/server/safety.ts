@@ -1,8 +1,6 @@
 import {
-  PositiveInt,
-  TrimmedNonEmptyString,
   isRuntimeModeAbove,
-  type OrchestrationV2UserInputQuestion,
+  type ChatAttachment,
   type ProviderApprovalDecision,
   type ProviderApprovalOption,
   type ProviderRequestKind,
@@ -12,63 +10,47 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as Schema from "effect/Schema";
 
 import type { PikeProjectTrustPolicySetting } from "../settings.ts";
-import {
-  PikeStructuredQuestionPayloadWire,
-  type PikeExecutionPolicySpecWire,
-  type PikeMcpServerPolicyRuleWire,
-  type PikeReadResourcesWire,
-  type PikeToolPolicyRuleWire,
+import type {
+  PikeAttachmentInputWire,
+  PikeExecutionPolicySpecWire,
+  PikeMcpServerPolicyRuleWire,
+  PikeReadResourcesWire,
 } from "./hostProtocolSchema.ts";
 
 export const PIKE_T3_MCP_SERVER_NAME = "t3-code";
 
-/**
- * Plan-Mode-safe read-only / inspection tools exposed by the built-in `t3-code` MCP server.
- * Mutating `t3-code` tools (e.g. `delegate_task`, `create_threads`, `t3_thread_send`,
- * `t3_project_create`, `pull_request_merge`, `t3_mcp_server_update`) are intentionally omitted
- * so Pike denies them while Plan Mode is active.
- */
-export const PIKE_T3_PLAN_MODE_ALLOWED_TOOLS: ReadonlyArray<string> = [
-  "ci_logs",
-  "device_list",
-  "device_screenshot",
-  "html_preview",
-  "list_issues",
-  "list_scheduled_tasks",
-  "list_thread_issues",
-  "list_thread_pull_requests",
-  "orchestrator_capabilities",
-  "preview_snapshot",
-  "preview_status",
-  "preview_wait_for",
-  "pull_request_list",
-  "pull_request_read",
-  "read_issue",
-  "read_pull_request_guide",
-  "t3_background_wait",
-  "t3_environment_links",
-  "t3_environment_read",
-  "t3_mcp_servers_read",
-  "t3_preview_list",
-  "t3_project_list",
-  "t3_project_read",
-  "t3_theme_read",
-  "t3_thread_list",
-  "t3_thread_read",
-  "t3_thread_search",
-  "t3_thread_wait",
-  "t3_worktree_list",
-  "t3_worktree_status",
-  "task_status",
-  "tool_search",
-];
+const PIKE_NATIVE_ATTACHMENT_MIME_TYPES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "application/pdf",
+]);
 
-function buildT3PlanModeToolRules(): Readonly<Record<string, PikeToolPolicyRuleWire>> {
-  const rules: Record<string, PikeToolPolicyRuleWire> = {};
-  for (const toolName of PIKE_T3_PLAN_MODE_ALLOWED_TOOLS) {
-    rules[toolName] = { allow_in_plan_mode: true };
+function normalizePikeAttachmentMimeType(mimeType: string): string {
+  const normalized = mimeType.trim().toLowerCase();
+  return normalized === "image/jpg" ? "image/jpeg" : normalized;
+}
+
+export function resolvePikeNativeAttachments(
+  attachments: ReadonlyArray<ChatAttachment> | undefined,
+  resolveAttachmentPath: (attachment: ChatAttachment) => string | null,
+): ReadonlyArray<PikeAttachmentInputWire> {
+  if (!attachments || attachments.length === 0) return [];
+  const resolved: Array<PikeAttachmentInputWire> = [];
+  for (const attachment of attachments) {
+    const mimeType = normalizePikeAttachmentMimeType(attachment.mimeType);
+    if (!PIKE_NATIVE_ATTACHMENT_MIME_TYPES.has(mimeType)) continue;
+    const filePath = resolveAttachmentPath(attachment);
+    if (filePath === null || filePath.trim().length === 0) continue;
+    const filename = attachment.name.trim();
+    resolved.push({
+      path: filePath,
+      mime_type: mimeType,
+      ...(filename.length > 0 ? { filename } : {}),
+    });
   }
-  return rules;
+  return resolved;
 }
 
 export function resolveProjectTrustOverride(
@@ -99,24 +81,11 @@ function clampRuntimeMode(
   return effective;
 }
 
-export function buildToolPolicyRule(
-  disposition: string,
-  allowInPlanMode = false,
-): PikeToolPolicyRuleWire {
-  if (!allowInPlanMode) {
-    return disposition;
-  }
-  return {
-    disposition,
-    allow_in_plan_mode: true,
-  };
-}
-
 export function buildPikeExecutionPolicySpec(
   runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
   cwdOverride?: string,
   options?: {
-    readonly allowPlanModeExemptions?: boolean;
+    readonly extraReadRoots?: ReadonlyArray<string>;
   },
 ): PikeExecutionPolicySpecWire {
   const effectiveMode = clampRuntimeMode(runtimePolicy.runtimeMode, runtimePolicy.maxRuntimeMode);
@@ -137,28 +106,26 @@ export function buildPikeExecutionPolicySpec(
     extraRoots.push(normalized);
   }
 
-  const allowPlanModeExemptions = options?.allowPlanModeExemptions !== false;
-  const planModeToolRules = allowPlanModeExemptions ? buildT3PlanModeToolRules() : undefined;
+  const extraReadRoots: Array<string> = [];
+  for (const rawRoot of options?.extraReadRoots ?? []) {
+    const normalized = normalizeRootPath(rawRoot);
+    if (normalized.length === 0 || seenRoots.has(normalized)) continue;
+    seenRoots.add(normalized);
+    extraReadRoots.push(normalized);
+  }
+
   const t3Rule: PikeMcpServerPolicyRuleWire | undefined =
     preset === "approval_required"
-      ? {
-          read_only: "allow",
-          ...(planModeToolRules !== undefined ? { tool_rules: planModeToolRules } : {}),
-        }
+      ? { read_only: "allow" }
       : preset === "auto_accept_edits"
-        ? {
-            read_only: "allow",
-            mutating: "allow",
-            ...(planModeToolRules !== undefined ? { tool_rules: planModeToolRules } : {}),
-          }
-        : planModeToolRules !== undefined
-          ? { tool_rules: planModeToolRules }
-          : undefined;
+        ? { read_only: "allow", mutating: "allow" }
+        : undefined;
   const mcpServerRules = t3Rule !== undefined ? { [PIKE_T3_MCP_SERVER_NAME]: t3Rule } : undefined;
 
   return {
     preset,
     ...(extraRoots.length > 0 ? { extra_roots: extraRoots } : {}),
+    ...(extraReadRoots.length > 0 ? { extra_read_roots: extraReadRoots } : {}),
     ...(mcpServerRules !== undefined ? { mcp_server_rules: mcpServerRules } : {}),
   };
 }
@@ -167,6 +134,7 @@ export function serializeExecutionPolicyKey(policy: PikeExecutionPolicySpecWire)
   return JSON.stringify({
     preset: policy.preset ?? null,
     extra_roots: policy.extra_roots ?? [],
+    extra_read_roots: policy.extra_read_roots ?? [],
     mcp_server_rules: policy.mcp_server_rules ?? null,
     tool_rules: policy.tool_rules ?? null,
   });
@@ -227,159 +195,6 @@ export const decodePikeMcpElicitationPayload = Schema.decodeUnknownOption(
 export const decodePikeMcpAuthRefreshPayload = Schema.decodeUnknownOption(
   PikeMcpAuthRefreshPayloadWire,
 );
-export const decodePikeStructuredQuestionPayload = Schema.decodeUnknownOption(
-  PikeStructuredQuestionPayloadWire,
-);
-
-export function mapPikeStructuredQuestionsToUserInput(
-  payload: PikeStructuredQuestionPayloadWire,
-): ReadonlyArray<OrchestrationV2UserInputQuestion> {
-  return payload.questions.map((question, questionIndex) => {
-    const id = TrimmedNonEmptyString.make(question.id.trim() || `question-${questionIndex + 1}`);
-    const header = TrimmedNonEmptyString.make(
-      question.header.trim() || question.id.trim() || `Question ${questionIndex + 1}`,
-    );
-    const prompt = TrimmedNonEmptyString.make(question.question.trim() || header);
-    const options = (question.options ?? []).map((opt, optionIndex) => {
-      const label = TrimmedNonEmptyString.make(
-        opt.label.trim() || opt.value?.trim() || `Option ${optionIndex + 1}`,
-      );
-      const description = TrimmedNonEmptyString.make(
-        opt.description.trim() || opt.label.trim() || `Option ${optionIndex + 1}`,
-      );
-      return {
-        label,
-        description,
-        ...(opt.value !== undefined ? { value: opt.value } : {}),
-        ...(opt.preview !== undefined ? { preview: opt.preview } : {}),
-      };
-    });
-    const minSelections =
-      question.min_selections !== undefined &&
-      Number.isFinite(question.min_selections) &&
-      Math.trunc(question.min_selections) > 0
-        ? PositiveInt.make(Math.trunc(question.min_selections))
-        : undefined;
-    let initialAnswer: string | undefined;
-    if (typeof question.initial_answer === "string") {
-      initialAnswer = question.initial_answer;
-    } else if (Array.isArray(question.initial_answer)) {
-      const nonEmpty = question.initial_answer
-        .map((entry) => entry.trim())
-        .filter((entry) => entry.length > 0);
-      if (nonEmpty.length > 0) {
-        initialAnswer = nonEmpty.join(", ");
-      }
-    }
-    return {
-      id,
-      header,
-      question: prompt,
-      options,
-      ...(question.multi_select !== undefined ? { multiSelect: question.multi_select } : {}),
-      ...(minSelections !== undefined ? { minSelections } : {}),
-      ...(question.allow_custom_answer !== undefined
-        ? { allowCustomAnswer: question.allow_custom_answer }
-        : {}),
-      ...(initialAnswer !== undefined ? { initialAnswer } : {}),
-      ...(question.required !== undefined ? { required: question.required } : {}),
-    };
-  });
-}
-
-export function buildStructuredQuestionHostResult(
-  payload: PikeStructuredQuestionPayloadWire,
-  input: Pick<ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput, "decision" | "answers">,
-): Record<string, unknown> {
-  if (input.decision === "cancel" || input.answers === undefined) {
-    return { outcome: "cancelled" };
-  }
-
-  const questionById = new Map(payload.questions.map((q) => [q.id, q] as const));
-  const answers: Array<Record<string, unknown>> = [];
-
-  for (const [questionId, rawValue] of Object.entries(input.answers)) {
-    const question = questionById.get(questionId);
-    const options = question?.options ?? [];
-    const matchOptionValue = (token: string): string | undefined => {
-      const matched = options.find(
-        (opt) => (opt.value !== undefined && opt.value === token) || opt.label === token,
-      );
-      return matched !== undefined ? (matched.value ?? matched.label) : undefined;
-    };
-
-    const selectedValues: Array<string> = [];
-    let customText: string | undefined;
-
-    if (Array.isArray(rawValue)) {
-      for (const entry of rawValue) {
-        if (typeof entry !== "string") continue;
-        const trimmed = entry.trim();
-        if (trimmed.length === 0) continue;
-        const matched = matchOptionValue(trimmed);
-        if (matched !== undefined) {
-          selectedValues.push(matched);
-        } else if (options.length === 0 || question?.allow_custom_answer === false) {
-          selectedValues.push(trimmed);
-        } else {
-          customText = customText ? `${customText}, ${trimmed}` : trimmed;
-        }
-      }
-    } else if (typeof rawValue === "string") {
-      const trimmed = rawValue.trim();
-      if (trimmed.length > 0) {
-        const matched = matchOptionValue(trimmed);
-        if (matched !== undefined) {
-          selectedValues.push(matched);
-        } else if (question?.multi_select === true && trimmed.includes(",")) {
-          const parts = trimmed
-            .split(",")
-            .map((part) => part.trim())
-            .filter((part) => part.length > 0);
-          for (const part of parts) {
-            selectedValues.push(matchOptionValue(part) ?? part);
-          }
-        } else if (options.length > 0 && question?.allow_custom_answer === false) {
-          selectedValues.push(trimmed);
-        } else {
-          customText = trimmed;
-        }
-      }
-    } else if (typeof rawValue === "object" && rawValue !== null) {
-      const record = rawValue as Record<string, unknown>;
-      const rawSelected = Array.isArray(record["selected_values"])
-        ? record["selected_values"]
-        : Array.isArray(record["selectedValues"])
-          ? record["selectedValues"]
-          : [];
-      for (const entry of rawSelected) {
-        if (typeof entry === "string" && entry.trim().length > 0) {
-          selectedValues.push(matchOptionValue(entry.trim()) ?? entry.trim());
-        }
-      }
-      const rawCustom =
-        typeof record["custom_text"] === "string"
-          ? record["custom_text"]
-          : typeof record["customText"] === "string"
-            ? record["customText"]
-            : undefined;
-      if (rawCustom !== undefined && rawCustom.trim().length > 0) {
-        customText = rawCustom.trim();
-      }
-    }
-
-    answers.push({
-      question_id: questionId,
-      selected_values: selectedValues,
-      ...(customText !== undefined ? { custom_text: customText } : {}),
-    });
-  }
-
-  return {
-    outcome: "answered",
-    answers,
-  };
-}
 
 function mapToolApprovalCategoryToRequestKind(category: string): ProviderRequestKind {
   switch (category) {

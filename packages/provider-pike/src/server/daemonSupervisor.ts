@@ -16,8 +16,12 @@ import {
   PIKE_HOST_PROTOCOL_VERSION,
   decodeForkSessionResult,
   decodePikeDaemonPingData,
+  decodePikeGenerateErrorOption,
+  decodePikeGenerateTextResponse,
   encodeForkSessionParams,
   type PikeDaemonPingDataWire,
+  type PikeGenerateTextRequestWire,
+  type PikeGenerateTextResponseWire,
 } from "./hostProtocolSchema.ts";
 import {
   connectPikeUnixClient,
@@ -79,6 +83,10 @@ export interface PikeDaemonSupervisor {
     },
     PikeDaemonSupervisorError
   >;
+  readonly generateText?: (input: {
+    readonly request: PikeGenerateTextRequestWire;
+    readonly timeoutMs?: number;
+  }) => Effect.Effect<PikeGenerateTextResponseWire, PikeDaemonSupervisorError>;
 }
 
 interface ManagedDaemonState {
@@ -508,6 +516,40 @@ export const makePikeDaemonSupervisor = Effect.fn("PikeDaemonSupervisor.make")(f
           new PikeDaemonSupervisorError({
             operation: "daemon_fork_session",
             detail: "Invalid daemon_fork_session payload.",
+            cause,
+          }),
+      });
+    }),
+    generateText: Effect.fn("PikeDaemonSupervisor.generateText")(function* (genInput) {
+      const endpoint = yield* ensureRunning();
+      const timeoutMs =
+        genInput.timeoutMs ??
+        (genInput.request.timeout_ms !== undefined ? genInput.request.timeout_ms + 5_000 : 120_000);
+      const frame = yield* sendControlRpc({
+        socketPath: endpoint.socketPath,
+        command: "daemon_generate_text",
+        params: genInput.request as unknown as Record<string, unknown>,
+        timeoutMs,
+      });
+      if (frame["success"] !== true) {
+        const errWire = decodePikeGenerateErrorOption(frame["data"]);
+        const detail =
+          errWire._tag === "Some"
+            ? errWire.value.message
+            : typeof frame["error"] === "string" && frame["error"].trim().length > 0
+              ? frame["error"].trim()
+              : "Pike daemon_generate_text returned an error response.";
+        return yield* new PikeDaemonSupervisorError({
+          operation: "daemon_generate_text",
+          detail,
+        });
+      }
+      return yield* Effect.try({
+        try: () => decodePikeGenerateTextResponse(frame["data"]),
+        catch: (cause) =>
+          new PikeDaemonSupervisorError({
+            operation: "daemon_generate_text",
+            detail: "Invalid daemon_generate_text payload.",
             cause,
           }),
       });

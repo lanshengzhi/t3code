@@ -1,4 +1,4 @@
-import { ProviderDriverKind, TextGenerationError } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -30,8 +30,6 @@ import {
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
-import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
-
 import { PikeSettings } from "../settings.ts";
 import { makePikeAdapterV2, type PikeAdapterV2DriverEnv } from "./adapter.ts";
 import { buildPikeWorkspaceOverlay } from "./catalog.ts";
@@ -39,6 +37,7 @@ import { makePikeDaemonSupervisor } from "./daemonSupervisor.ts";
 import { runPikeWorkspaceSnapshot } from "./probeClient.ts";
 import type { PikeProbeResultWire } from "./probeSchema.ts";
 import { buildInitialPikeProviderSnapshot, checkPikeProviderStatus } from "./status.ts";
+import { makePikeTextGeneration } from "./textGeneration.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("pike");
 const decodePikeSettings = Schema.decodeSync(PikeSettings);
@@ -53,24 +52,6 @@ const WATCHED_FILES_BY_KIND = {
   data: new Set(["provider-credentials.json"]),
   state: new Set(["model-catalog-cache.json"]),
 } as const;
-
-const unsupportedTextGeneration: ProviderTextGeneration = (() => {
-  const unsupported = (operation: string) =>
-    Effect.fail(
-      new TextGenerationError({
-        operation,
-        detail: "Pike does not provide application text generation in Milestone 1.",
-      }),
-    );
-  return {
-    generateCommitMessage: () => unsupported("generateCommitMessage"),
-    generatePrContent: () => unsupported("generatePrContent"),
-    generateBranchName: () => unsupported("generateBranchName"),
-    generateThreadTitle: () => unsupported("generateThreadTitle"),
-    generateReviewGuide: () => unsupported("generateReviewGuide"),
-    generateTranscriptionPostProcessing: () => unsupported("generateTranscriptionPostProcessing"),
-  };
-})();
 
 export type PikeDriverEnv =
   | PikeAdapterV2DriverEnv
@@ -267,6 +248,13 @@ export const PikeDriver: ProviderDriver<PikeSettings, PikeDriverEnv> = {
         Ref.get(lastProbeRef).pipe(Effect.map((probe) => probe?.capabilities)),
     });
 
+    const textGeneration = yield* makePikeTextGeneration({
+      settings: effectiveConfig,
+      environment: processEnv,
+      daemonSupervisor,
+      host,
+    });
+
     const refreshModels = Effect.fn("PikeDriver.refreshModels")(function* () {
       if (!effectiveConfig.enabled) return;
       yield* Ref.update(activeRefreshRequestsRef, (count) => count + 1);
@@ -350,7 +338,7 @@ export const PikeDriver: ProviderDriver<PikeSettings, PikeDriverEnv> = {
       workspaceRescans: Stream.fromQueue(workspaceRescansQueue),
       invalidateCaches: Ref.set(lastProbeRef, undefined),
       orchestrationAdapter,
-      textGeneration: unsupportedTextGeneration,
+      textGeneration,
     } satisfies ProviderInstance;
   }),
 };

@@ -16,7 +16,6 @@ import {
   decodePikeInitializeData,
   decodePikeInjectHistoryData,
   decodePikeResumeRunData,
-  decodePikeSetPlanModeData,
   decodePikeSubmitPromptData,
   decodePikeSwitchBranchData,
 } from "./hostProtocolSchema.ts";
@@ -34,11 +33,9 @@ export const PIKE_GOLDEN_FIXTURE_FILES = [
   "05_probe_ready_catalog.json",
   "06_probe_unauthenticated_and_0600_warning.json",
   "07_daemon_workspace_snapshot_undecided_and_trusted.jsonl",
-  "08_plan_mode_and_read_only_ceiling.jsonl",
-  "09_planning_tools_and_structured_questions.jsonl",
-  "10_branch_rollback_and_restart_durability.jsonl",
-  "11_concurrent_fork_and_context_handoff.jsonl",
-  "12_compaction_and_full_history_hydration.jsonl",
+  "08_branch_rollback_and_restart_durability.jsonl",
+  "09_concurrent_fork_and_context_handoff.jsonl",
+  "10_compaction_and_full_history_hydration.jsonl",
 ] as const;
 
 export type PikeGoldenFixtureFile = (typeof PIKE_GOLDEN_FIXTURE_FILES)[number];
@@ -112,15 +109,9 @@ function validateJsonlTranscript(file: PikeGoldenFixtureFile, raw: string): numb
   let sawToolApproval = false;
   let sawMcpElicitation = false;
   let sawMcpAuthRefresh = false;
-  let sawStructuredQuestion = false;
   let sawResumeRun = false;
   let sawDaemonProbe = false;
   let sawWorkspaceSnapshotCount = 0;
-  let sawPlanModeChanged = false;
-  let sawTodoListUpdated = false;
-  let sawProposedPlanDelta = false;
-  let sawProposedPlanCommitted = false;
-  let sawValidationError = false;
   let sawBranchSwitched = false;
   let sawInjectHistory = false;
   let sawForkSession = false;
@@ -160,17 +151,12 @@ function validateJsonlTranscript(file: PikeGoldenFixtureFile, raw: string): numb
           );
         }
         lastRevision = decoded.revision;
-        if (decoded.patch.kind === "plan_mode_changed") sawPlanModeChanged = true;
-        if (decoded.patch.kind === "todo_list_updated") sawTodoListUpdated = true;
-        if (decoded.patch.kind === "proposed_plan_delta") sawProposedPlanDelta = true;
-        if (decoded.patch.kind === "proposed_plan_committed") sawProposedPlanCommitted = true;
         if (decoded.patch.kind === "branch_switched") sawBranchSwitched = true;
         if (decoded.patch.kind === "compaction_completed") sawCompactionCompleted = true;
       } else if (decoded.type === "host_request") {
         if (decoded.kind === "tool_approval") sawToolApproval = true;
         if (decoded.kind === "mcp_elicitation") sawMcpElicitation = true;
         if (decoded.kind === "mcp_auth_refresh") sawMcpAuthRefresh = true;
-        if (decoded.kind === "structured_question") sawStructuredQuestion = true;
       } else if (decoded.type === "response" && decoded.success) {
         if (decoded.command === "initialize") {
           decodePikeInitializeData(decoded.data);
@@ -189,8 +175,6 @@ function validateJsonlTranscript(file: PikeGoldenFixtureFile, raw: string): numb
         } else if (decoded.command === "daemon_workspace_snapshot") {
           decodePikeDaemonWorkspaceResponse(parsed.frame);
           sawWorkspaceSnapshotCount++;
-        } else if (decoded.command === "set_plan_mode") {
-          decodePikeSetPlanModeData(decoded.data);
         } else if (decoded.command === "switch_branch") {
           decodePikeSwitchBranchData(decoded.data);
         } else if (decoded.command === "fork_session") {
@@ -209,10 +193,6 @@ function validateJsonlTranscript(file: PikeGoldenFixtureFile, raw: string): numb
         } else if (decoded.command === "get_history") {
           decodePikeGetSnapshotData(decoded.data);
           sawGetHistory = true;
-        }
-      } else if (decoded.type === "response" && !decoded.success) {
-        if (decoded.error_code === "validation_error") {
-          sawValidationError = true;
         }
       }
     } catch (error) {
@@ -249,26 +229,11 @@ function validateJsonlTranscript(file: PikeGoldenFixtureFile, raw: string): numb
       `Golden transcript ${file} must include daemon_probe and both undecided/trusted daemon_workspace_snapshot responses.`,
     );
   }
-  if (file === "08_plan_mode_and_read_only_ceiling.jsonl" && !sawPlanModeChanged) {
-    throw new Error(`Golden transcript ${file} must include plan_mode_changed patches.`);
-  }
-  if (
-    file === "09_planning_tools_and_structured_questions.jsonl" &&
-    (!sawTodoListUpdated ||
-      !sawProposedPlanDelta ||
-      !sawProposedPlanCommitted ||
-      !sawStructuredQuestion ||
-      !sawValidationError)
-  ) {
-    throw new Error(
-      `Golden transcript ${file} must include todo_list_updated, proposed_plan_delta/committed, structured_question host_request, and validation_error response.`,
-    );
-  }
-  if (file === "10_branch_rollback_and_restart_durability.jsonl" && !sawBranchSwitched) {
+  if (file === "08_branch_rollback_and_restart_durability.jsonl" && !sawBranchSwitched) {
     throw new Error(`Golden transcript ${file} must include branch_switched patches.`);
   }
   if (
-    file === "11_concurrent_fork_and_context_handoff.jsonl" &&
+    file === "09_concurrent_fork_and_context_handoff.jsonl" &&
     (!sawInjectHistory || !sawForkSession || !sawDaemonForkSession)
   ) {
     throw new Error(
@@ -276,7 +241,7 @@ function validateJsonlTranscript(file: PikeGoldenFixtureFile, raw: string): numb
     );
   }
   if (
-    file === "12_compaction_and_full_history_hydration.jsonl" &&
+    file === "10_compaction_and_full_history_hydration.jsonl" &&
     (!sawCompactionCompleted || !sawGetHistory)
   ) {
     throw new Error(
@@ -538,7 +503,7 @@ export const syncPikeGoldenFixtures = Effect.fn("syncPikeGoldenFixtures")(functi
     });
   }
 
-  // Validate all 7 generated source fixtures against provider-pike Effect Schemas BEFORE copying.
+  // Validate all 10 generated source fixtures against provider-pike Effect Schemas BEFORE copying.
   const sourceReport = yield* validatePikeGoldenFixturesDir(sourceFixturesDir);
 
   if (options.mode === "sync") {

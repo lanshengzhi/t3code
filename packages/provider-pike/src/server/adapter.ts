@@ -10,6 +10,7 @@ import {
   type ProviderSessionId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import { brokenVersionDetail } from "@t3tools/provider-core/server/compatibility";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -20,6 +21,7 @@ import type {
   ProviderSelectionTransitionInput,
   ProviderSelectionTransitionPlan,
 } from "@t3tools/provider-core/server/selectionTransition";
+import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as Cause from "effect/Cause";
@@ -56,19 +58,18 @@ import {
   type PikeMcpSessionBundle,
 } from "./mcpInjection.ts";
 import { PikeTurnProjector, projectPikeThreadSnapshot } from "./projection.ts";
+import type { PikeProbeSkillWire } from "./probeSchema.ts";
 import {
   PIKE_T3_MCP_SERVER_NAME,
   buildMcpElicitationHostResult,
   buildPikeExecutionPolicySpec,
-  buildStructuredQuestionHostResult,
   buildToolApprovalHostResult,
   decodePikeMcpAuthRefreshPayload,
   decodePikeMcpElicitationPayload,
-  decodePikeStructuredQuestionPayload,
   decodePikeToolApprovalPayload,
   describeMcpElicitationOptions,
   describeToolApproval,
-  mapPikeStructuredQuestionsToUserInput,
+  resolvePikeNativeAttachments,
   resolveProjectTrustOverride,
   serializeExecutionPolicyKey,
 } from "./safety.ts";
@@ -181,16 +182,10 @@ function buildPikeCapabilities(
   negotiatedCapabilities?: ReadonlyArray<string>,
 ): OrchestrationV2ProviderCapabilities {
   const capSet = new Set(negotiatedCapabilities ?? []);
-  const hasPlanMode = capSet.has("plan_mode");
-  const hasStructuredQuestions = capSet.has("structured_questions");
   const hasBranchRollback = capSet.has("branch_rollback");
   const hasForkSession = capSet.has("fork_session");
   const hasReadThreadSnapshot =
-    hasBranchRollback ||
-    hasForkSession ||
-    capSet.has("context_handoff") ||
-    hasPlanMode ||
-    hasStructuredQuestions;
+    hasBranchRollback || hasForkSession || capSet.has("context_handoff");
 
   return {
     ...PIKE_CAPABILITIES_M1,
@@ -207,17 +202,6 @@ function buildPikeCapabilities(
       ...PIKE_CAPABILITIES_M1.turns,
       activeSteeringAcceptsAttachments: true,
       activeSteeringDuringCompaction: true,
-    },
-    streaming: {
-      ...PIKE_CAPABILITIES_M1.streaming,
-      streamsPlanText: hasPlanMode,
-    },
-    planning: {
-      emitsPlanUpdated: hasPlanMode,
-      emitsTodoList: hasPlanMode,
-      emitsProposedPlan: hasPlanMode,
-      supportsStructuredQuestions: hasStructuredQuestions,
-      planDeltasHaveItemIds: hasPlanMode,
     },
     checkpointing: {
       ...PIKE_CAPABILITIES_M1.checkpointing,
@@ -274,7 +258,40 @@ function resolveCodemodeFromSelection(
 }
 
 function resolveEffectiveCodemode(selection: ModelSelection, settings: PikeSettings): string {
-  return resolveCodemodeFromSelection(selection, settings) ?? "off";
+  return resolveCodemodeFromSelection(selection, settings) ?? "on";
+}
+
+function normalizeDisabledSkills(skills: ReadonlyArray<string> | undefined): ReadonlyArray<string> {
+  if (!skills || skills.length === 0) return [];
+  return [...new Set(skills.map((s) => s.trim()).filter((s) => s.length > 0))].sort((a, b) =>
+    a.localeCompare(b),
+  );
+}
+
+function serializeDisabledSkillsKey(skills: ReadonlyArray<string> | undefined): string {
+  return JSON.stringify(normalizeDisabledSkills(skills));
+}
+
+function extractInvokedSkills(
+  text: string,
+  skillsByName: ReadonlyMap<string, PikeProbeSkillWire>,
+  disabledSkills: ReadonlySet<string>,
+  mentionsFrom = 0,
+): ReadonlyArray<string> {
+  if (skillsByName.size === 0 || text.length === 0) return [];
+  const seen = new Set<string>();
+  const invoked: Array<string> = [];
+  for (const match of text.matchAll(SKILL_MENTION_PATTERN)) {
+    const start = (match.index ?? 0) + (match[1]?.length ?? 0);
+    if (start < mentionsFrom) continue;
+    const name = match[2]?.trim() ?? "";
+    if (name.length === 0 || seen.has(name) || disabledSkills.has(name)) continue;
+    const skill = skillsByName.get(name);
+    if (skill === undefined || skill.user_invocable === false) continue;
+    seen.add(name);
+    invoked.push(name);
+  }
+  return invoked;
 }
 
 function buildDaemonSessionKey(instanceId: ProviderInstanceId, threadId: ThreadId): string {
@@ -296,7 +313,6 @@ function buildPikeSessionSpec(input: {
   readonly executionPolicy: PikeExecutionPolicySpecWire;
   readonly mcpBundle: PikeMcpSessionBundle;
   readonly historyProjection: PikeHistoryProjection;
-  readonly planMode?: boolean;
   readonly resumeLocator?: string;
 }): PikeSessionSpecWire {
   const model = normalizeModelForPike(input.modelSelection.model);
@@ -320,7 +336,6 @@ function buildPikeSessionSpec(input: {
     ...(cacheRetention && cacheRetention.length > 0 ? { cache_retention: cacheRetention } : {}),
     ...(promptCacheScope !== undefined ? { prompt_cache_scope: promptCacheScope } : {}),
     ...(codemode !== undefined ? { codemode } : {}),
-    ...(input.planMode === true ? { plan_mode: true } : {}),
     execution_policy: input.executionPolicy,
     ...(trustOverride !== undefined ? { project_trust_override: trustOverride } : {}),
     ...(input.mcpBundle.disabledSkills.length > 0
@@ -577,7 +592,15 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
     openSession: Effect.fn("PikeAdapterV2.openSession")(function* (sessionInput) {
       const cwd = sessionInput.runtimePolicy.cwd ?? host.paths.cwd;
       const daemonKey = buildDaemonSessionKey(options.instanceId, sessionInput.threadId);
-      const initialExecutionPolicy = buildPikeExecutionPolicySpec(sessionInput.runtimePolicy, cwd);
+      const attachmentsReadRoots =
+        host.paths.attachmentsDir.trim().length > 0 ? [host.paths.attachmentsDir] : undefined;
+      const executionPolicyOptions =
+        attachmentsReadRoots !== undefined ? { extraReadRoots: attachmentsReadRoots } : undefined;
+      const initialExecutionPolicy = buildPikeExecutionPolicySpec(
+        sessionInput.runtimePolicy,
+        cwd,
+        executionPolicyOptions,
+      );
       const initialMcpConfig = yield* mcpSessions.read(sessionInput.threadId);
       const initialMcpBundle = buildPikeMcpSessionBundle({
         threadId: sessionInput.threadId,
@@ -591,7 +614,6 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         executionPolicy: initialExecutionPolicy,
         mcpBundle: initialMcpBundle,
         historyProjection: defaultProjection,
-        planMode: sessionInput.runtimePolicy.interactionMode === "plan",
         ...(sessionInput.initialNativeThreadId !== undefined
           ? { resumeLocator: sessionInput.initialNativeThreadId }
           : {}),
@@ -634,10 +656,12 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             handshake.snapshot.provider,
           ));
       let currentRuntimePolicy = sessionInput.runtimePolicy;
-      let lastObservedInteractionMode = sessionInput.runtimePolicy.interactionMode;
       let currentCwd = handshake.cwd || cwd;
       let appliedExecutionPolicyKey = serializeExecutionPolicyKey(initialExecutionPolicy);
       let appliedMcpServers = indexPikeMcpServers(initialMcpBundle.explicitMcpServers);
+      let appliedDisabledSkillsKey = serializeDisabledSkillsKey(
+        handshake.snapshot.resources.disabled_skills ?? initialMcpBundle.disabledSkills,
+      );
       let appliedThinking = handshake.snapshot.thinking_level;
       let appliedCacheRetention = handshake.snapshot.cache_retention;
       let appliedPromptCacheScope = handshake.snapshot.prompt_cache_scope;
@@ -729,6 +753,30 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             if (frame.patch.prompt_cache_scope !== undefined) {
               appliedPromptCacheScope = frame.patch.prompt_cache_scope;
             }
+          } else if (frame.patch.kind === "branch_switched") {
+            if (frame.patch.model !== undefined && frame.patch.model.trim().length > 0) {
+              appliedModel = canonicalizePikeModel(
+                frame.patch.model,
+                frame.patch.provider,
+                appliedModel,
+              );
+            }
+            if (frame.patch.thinking_level !== undefined) {
+              appliedThinking = frame.patch.thinking_level;
+            }
+          } else if (frame.patch.kind === "session_replaced") {
+            if (frame.patch.model.trim().length > 0) {
+              appliedModel = canonicalizePikeModel(
+                frame.patch.model,
+                frame.patch.provider,
+                appliedModel,
+              );
+            }
+            appliedThinking = frame.patch.thinking_level;
+          } else if (frame.patch.kind === "resources_reloaded") {
+            appliedDisabledSkillsKey = serializeDisabledSkillsKey(
+              frame.patch.resources.disabled_skills,
+            );
           }
           const projected = projector.applyPatch(frame.patch, now);
           yield* emitEvents(projected);
@@ -976,54 +1024,6 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             yield* emitEvents(opened);
             return;
           }
-          if (frame.kind === "structured_question") {
-            const parsed = decodePikeStructuredQuestionPayload(frame.payload);
-            if (parsed._tag === "None") {
-              yield* client
-                .sendHostResponse({
-                  id: frame.id,
-                  ok: true,
-                  result: { outcome: "cancelled" },
-                })
-                .pipe(Effect.ignore);
-              return;
-            }
-            const payload = parsed.value;
-            const interactionId = frame.interaction_id ?? frame.id;
-            const activeTurn = projector.state.activeTurn;
-            const allocatedId = yield* idAllocator.allocate
-              .runtimeRequest({
-                driver: PIKE_PROVIDER,
-                ...(activeTurn !== null ? { providerTurnId: activeTurn.providerTurn.id } : {}),
-                nativeRequestId: interactionId,
-              })
-              .pipe(Effect.option);
-            if (allocatedId._tag === "None") {
-              yield* client
-                .sendHostResponse({
-                  id: frame.id,
-                  ok: true,
-                  result: { outcome: "cancelled" },
-                })
-                .pipe(Effect.ignore);
-              return;
-            }
-            const questions = mapPikeStructuredQuestionsToUserInput(payload);
-            const firstHeader = questions[0]?.header ?? "Questions";
-            const opened = projector.openStructuredQuestionInteraction({
-              requestId: allocatedId.value,
-              providerSessionId: sessionInput.providerSessionId,
-              fallbackThreadId: sessionInput.threadId,
-              hostRequestId: frame.id,
-              interactionId,
-              title: questions.length === 1 ? firstHeader : "Questions",
-              questions,
-              structuredQuestionPayload: payload,
-              now,
-            });
-            yield* emitEvents(opened);
-            return;
-          }
         }
       });
 
@@ -1243,7 +1243,11 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
       ) {
         currentRuntimePolicy = runtimePolicy;
-        const targetPolicy = buildPikeExecutionPolicySpec(runtimePolicy, currentCwd);
+        const targetPolicy = buildPikeExecutionPolicySpec(
+          runtimePolicy,
+          currentCwd,
+          executionPolicyOptions,
+        );
         const nextKey = serializeExecutionPolicyKey(targetPolicy);
         if (nextKey === appliedExecutionPolicyKey) {
           return;
@@ -1261,47 +1265,39 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         appliedExecutionPolicyKey = nextKey;
       });
 
-      const syncPlanMode = Effect.fn("PikeAdapterV2.syncPlanMode")(function* (
-        runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
-      ) {
-        const nextMode = runtimePolicy.interactionMode;
-        if (nextMode === lastObservedInteractionMode) {
-          return;
-        }
-        lastObservedInteractionMode = nextMode;
-        if (!negotiatedCapabilities.has("plan_mode")) {
-          return;
-        }
-        yield* client.setPlanMode(nextMode === "plan").pipe(
-          Effect.mapError(
-            (cause) =>
-              new ProviderAdapter.ProviderAdapterProtocolError({
-                driver: PIKE_PROVIDER,
-                detail: "Failed to update Pike Plan Mode.",
-                cause,
-              }),
-          ),
-        );
-      });
-
       const syncMcpServers = Effect.fn("PikeAdapterV2.syncMcpServers")(function* () {
         const latestConfig = yield* mcpSessions.read(sessionInput.threadId);
         const nextServers = indexPikeMcpServers(buildPikeExplicitMcpServers(latestConfig));
         const operations = diffPikeMcpServerSpecs(appliedMcpServers, nextServers);
-        if (operations.length === 0) {
-          return;
+        if (operations.length > 0) {
+          yield* client.reconcileMcpServers(operations).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: PIKE_PROVIDER,
+                  detail: "Failed to reconcile Pike MCP servers.",
+                  cause,
+                }),
+            ),
+          );
+          appliedMcpServers = nextServers;
         }
-        yield* client.reconcileMcpServers(operations).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ProviderAdapter.ProviderAdapterProtocolError({
-                driver: PIKE_PROVIDER,
-                detail: "Failed to reconcile Pike MCP servers.",
-                cause,
-              }),
-          ),
-        );
-        appliedMcpServers = nextServers;
+
+        const nextDisabledSkills = normalizeDisabledSkills(latestConfig?.tools?.disabledSkills);
+        const nextDisabledKey = serializeDisabledSkillsKey(nextDisabledSkills);
+        if (nextDisabledKey !== appliedDisabledSkillsKey) {
+          const updated = yield* client.setDisabledSkills(nextDisabledSkills).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: PIKE_PROVIDER,
+                  detail: "Failed to update Pike disabled skills.",
+                  cause,
+                }),
+            ),
+          );
+          appliedDisabledSkillsKey = serializeDisabledSkillsKey(updated);
+        }
       });
 
       const reattachForWorkspaceChange = Effect.fn("PikeAdapterV2.reattachForWorkspaceChange")(
@@ -1316,7 +1312,11 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           yield* Fiber.interrupt(pumpFiber).pipe(Effect.ignore);
           yield* supervisor.closeSession(daemonKey, { force: true }).pipe(Effect.ignore);
 
-          const executionPolicy = buildPikeExecutionPolicySpec(runtimePolicy, targetCwd);
+          const executionPolicy = buildPikeExecutionPolicySpec(
+            runtimePolicy,
+            targetCwd,
+            executionPolicyOptions,
+          );
           const mcpConfig = yield* mcpSessions.read(sessionInput.threadId);
           const mcpBundle = buildPikeMcpSessionBundle({
             threadId: sessionInput.threadId,
@@ -1331,7 +1331,6 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             executionPolicy,
             mcpBundle,
             historyProjection: defaultProjection,
-            planMode: runtimePolicy.interactionMode === "plan",
             ...(resumeLocator.length > 0 ? { resumeLocator } : {}),
           });
           const reattached = yield* attachWithCompatibilityCheck({
@@ -1346,9 +1345,11 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           negotiatedCapabilities = new Set<string>(handshake.capabilities);
           currentCwd = handshake.cwd || targetCwd;
           currentRuntimePolicy = runtimePolicy;
-          lastObservedInteractionMode = runtimePolicy.interactionMode;
           appliedExecutionPolicyKey = serializeExecutionPolicyKey(executionPolicy);
           appliedMcpServers = indexPikeMcpServers(mcpBundle.explicitMcpServers);
+          appliedDisabledSkillsKey = serializeDisabledSkillsKey(
+            handshake.snapshot.resources.disabled_skills ?? mcpBundle.disabledSkills,
+          );
           projector.state.cwd = currentCwd;
           projector.state.hasCommittedGenesis = handshake.snapshot.has_committed_genesis;
           genesisEntry.hasCommittedGenesis = handshake.snapshot.has_committed_genesis;
@@ -1356,9 +1357,40 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             committedGenesisThreads.add(sessionInput.threadId);
           }
           appliedModel = normalizeModelForPike(handshake.model || currentSelection.model);
+          appliedThinking = handshake.snapshot.thinking_level;
           const reattachNow = yield* DateTime.now;
           yield* emitEvents(projector.applySnapshot(handshake.snapshot, reattachNow));
           pumpFiber = yield* startEventPump(client).pipe(Scope.provide(runtimeScope));
+        },
+      );
+
+      const resolveTurnPromptPayload = Effect.fn("PikeAdapterV2.resolveTurnPromptPayload")(
+        function* (
+          message: ProviderAdapter.ProviderAdapterTurnInput["message"],
+          inlineContextLength?: number,
+        ) {
+          const prompt =
+            message.attachments.length > 0
+              ? yield* providerMessageTextWithAttachmentPaths({
+                  text: message.text,
+                  attachments: message.attachments,
+                  resolveAttachmentPath: host.resolveAttachmentPath,
+                  ...(host.resolveExtractedTextPath !== undefined
+                    ? { resolveExtractedTextPath: host.resolveExtractedTextPath }
+                    : {}),
+                })
+              : message.text;
+          const attachments = resolvePikeNativeAttachments(
+            message.attachments,
+            host.resolveAttachmentPath,
+          );
+          const invokedSkills = extractInvokedSkills(
+            message.text,
+            projector.state.skillsByName,
+            projector.state.disabledSkills,
+            inlineContextLength ?? 0,
+          );
+          return { prompt, attachments, invokedSkills };
         },
       );
 
@@ -1378,9 +1410,6 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           cause,
         });
 
-      const isPlanModeToggleSlashCommand = (prompt: string): boolean =>
-        /^\/plan(?:\s+(?:on|off))?$/i.test(prompt.trim());
-
       const syncPreTurnState = Effect.fn("PikeAdapterV2.syncPreTurnState")(function* (
         input: Pick<
           ProviderAdapter.ProviderAdapterTurnInput,
@@ -1393,7 +1422,6 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           );
         }
         yield* syncExecutionPolicy(input.runtimePolicy).pipe(
-          Effect.andThen(syncPlanMode(input.runtimePolicy)),
           Effect.andThen(syncMcpServers()),
           Effect.andThen(
             input.modelSelection !== undefined
@@ -1448,7 +1476,6 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             );
           } else {
             yield* syncExecutionPolicy(input.runtimePolicy);
-            yield* syncPlanMode(input.runtimePolicy);
             yield* syncMcpServers();
           }
           const ensureNow = yield* DateTime.now;
@@ -1483,7 +1510,6 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           } else {
             if (input.runtimePolicy !== undefined) {
               yield* syncExecutionPolicy(input.runtimePolicy);
-              yield* syncPlanMode(input.runtimePolicy);
             }
             yield* syncMcpServers();
             if (input.modelSelection !== undefined) {
@@ -1540,6 +1566,7 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
         }),
         startTurn: Effect.fn("PikeAdapterV2.startTurn")(function* (input) {
           yield* syncPreTurnState(input);
+          const payload = yield* resolveTurnPromptPayload(input.message, input.inlineContextLength);
           const turnNow = yield* DateTime.now;
           const preStartEvents = projector.beginTurn({
             turnInput: input,
@@ -1548,23 +1575,15 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           });
           const result = yield* client
             .submitPrompt({
-              prompt: input.message.text,
+              prompt: payload.prompt,
+              ...(payload.attachments.length > 0 ? { attachments: payload.attachments } : {}),
+              ...(payload.invokedSkills.length > 0 ? { invokedSkills: payload.invokedSkills } : {}),
               rejectIfBusy: true,
             })
             .pipe(
               Effect.tapError(() => Effect.sync(() => projector.rollbackTurn(input.runId))),
               Effect.mapError((cause) => makeTurnStartError(input, cause)),
             );
-          if (
-            !result.queued &&
-            (result.turnId === undefined || result.turnId.trim().length === 0) &&
-            isPlanModeToggleSlashCommand(input.message.text)
-          ) {
-            const settleNow = yield* DateTime.now;
-            const settleEvents = projector.completeImmediateTurn(settleNow);
-            yield* emitEvents([...preStartEvents, ...settleEvents]);
-            return;
-          }
           const confirmEvents = projector.confirmTurnNativeId(result.turnId);
           yield* emitEvents([...preStartEvents, ...confirmEvents]);
         }),
@@ -1650,25 +1669,32 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
           if (input.modelSelection !== undefined) {
             yield* applyLiveSelectionOptions(currentSelection, input.modelSelection, false);
           }
+          const payload = yield* resolveTurnPromptPayload(input.message);
           const pendingEvent = projector.registerPendingSteer({
             messageId: input.message.messageId,
-            text: input.message.text,
+            text: payload.prompt,
             runId: input.runId,
           });
-          yield* client.steerPrompt({ prompt: input.message.text }).pipe(
-            Effect.tapError(() =>
-              Effect.sync(() => projector.rollbackPendingSteer(input.message.messageId)),
-            ),
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterSteerRunError({
-                  driver: PIKE_PROVIDER,
-                  providerThreadId: input.providerThread.id,
-                  providerTurnId: input.providerTurnId,
-                  cause,
-                }),
-            ),
-          );
+          yield* client
+            .steerPrompt({
+              prompt: payload.prompt,
+              ...(payload.attachments.length > 0 ? { attachments: payload.attachments } : {}),
+              ...(payload.invokedSkills.length > 0 ? { invokedSkills: payload.invokedSkills } : {}),
+            })
+            .pipe(
+              Effect.tapError(() =>
+                Effect.sync(() => projector.rollbackPendingSteer(input.message.messageId)),
+              ),
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterSteerRunError({
+                    driver: PIKE_PROVIDER,
+                    providerThreadId: input.providerThread.id,
+                    providerTurnId: input.providerTurnId,
+                    cause,
+                  }),
+              ),
+            );
           if (
             pendingEvent !== undefined &&
             projector.isPendingSteerActive(input.message.messageId)
@@ -1784,32 +1810,6 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
                   })
                   .pipe(Effect.mapError(sendError));
               }
-            } else if (
-              pending.kind === "structured_question" &&
-              pending.structuredQuestionPayload !== undefined
-            ) {
-              const result = buildStructuredQuestionHostResult(
-                pending.structuredQuestionPayload,
-                input,
-              );
-              if (pending.hostRequestId !== undefined) {
-                yield* client
-                  .sendHostResponse({
-                    id: pending.hostRequestId,
-                    ok: true,
-                    result,
-                    awaitInteractionId: pending.interactionId,
-                  })
-                  .pipe(Effect.mapError(sendError));
-              } else {
-                yield* client
-                  .resolveInteraction({
-                    interaction_id: pending.interactionId,
-                    kind: "structured_question",
-                    ...result,
-                  })
-                  .pipe(Effect.mapError(sendError));
-              }
             } else {
               return yield* sendError(
                 new Error(`Unsupported pending Pike interaction kind '${pending.kind}'.`),
@@ -1872,19 +1872,9 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
                 ),
               );
             }
-            yield* client
-              .switchBranch({
-                turnId,
-                stopBackgroundJobs: true,
-              })
-              .pipe(Effect.mapError(rollbackError));
+            yield* client.switchBranch({ turnId }).pipe(Effect.mapError(rollbackError));
           } else {
-            yield* client
-              .switchBranch({
-                recordId: null,
-                stopBackgroundJobs: true,
-              })
-              .pipe(Effect.mapError(rollbackError));
+            yield* client.switchBranch({ recordId: null }).pipe(Effect.mapError(rollbackError));
             projector.state.hasCommittedGenesis = false;
             genesisEntry.hasCommittedGenesis = false;
             committedGenesisThreads.delete(sessionInput.threadId);
@@ -1904,9 +1894,6 @@ export const makePikeAdapterV2 = Effect.fn("PikeAdapterV2.make")(function* (
             if (tid.trim().length > 0) {
               projector.state.retainedTurnIds.add(tid.trim());
             }
-          }
-          if (history.snapshot.plan_mode !== undefined) {
-            projector.state.planMode = history.snapshot.plan_mode;
           }
 
           const rollbackNow = yield* DateTime.now;

@@ -63,7 +63,7 @@ function withPikeDraftDefaults(
 ): ServerProviderDraft {
   return {
     ...draft,
-    supportsTextGeneration: false,
+    supportsTextGeneration: true,
     setup: PIKE_SETUP,
     ...(extra?.subProviders && extra.subProviders.length > 0
       ? { subProviders: extra.subProviders }

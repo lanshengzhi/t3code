@@ -21,12 +21,13 @@ import {
   decodePikeInjectHistoryData,
   decodePikeResumeRunData,
   decodePikeSetCachePolicyData,
-  decodePikeSetPlanModeData,
+  decodePikeSetDisabledSkillsData,
   decodePikeSetThinkingLevelData,
   decodePikeSubmitPromptData,
   decodePikeSwitchBranchData,
   decodePikeSwitchModelData,
   encodeForkSessionParams,
+  type PikeAttachmentInputWire,
   type PikeCompactSessionDataWire,
   type PikeContextHandoffMessageWire,
   type PikeExecutionPolicySpecWire,
@@ -97,7 +98,8 @@ export interface PikeHostProtocolClient {
   }) => Effect.Effect<PikeHandshakeResult, PikeHostProtocolError>;
   readonly submitPrompt: (input: {
     readonly prompt: string;
-    readonly images?: ReadonlyArray<{ readonly data: string; readonly mime_type: string }>;
+    readonly attachments?: ReadonlyArray<PikeAttachmentInputWire>;
+    readonly invokedSkills?: ReadonlyArray<string>;
     readonly rejectIfBusy?: boolean;
   }) => Effect.Effect<
     { readonly queued: boolean; readonly turnId?: string },
@@ -105,7 +107,8 @@ export interface PikeHostProtocolClient {
   >;
   readonly steerPrompt: (input: {
     readonly prompt: string;
-    readonly images?: ReadonlyArray<{ readonly data: string; readonly mime_type: string }>;
+    readonly attachments?: ReadonlyArray<PikeAttachmentInputWire>;
+    readonly invokedSkills?: ReadonlyArray<string>;
   }) => Effect.Effect<{ readonly queued: boolean }, PikeHostProtocolError>;
   readonly interruptRun: (input?: {
     readonly clearUserQueue?: boolean;
@@ -130,16 +133,12 @@ export interface PikeHostProtocolClient {
     PikeHostProtocolError
   >;
   readonly setSessionName: (name: string) => Effect.Effect<void, PikeHostProtocolError>;
-  readonly setPlanMode: (
-    planMode: boolean,
-  ) => Effect.Effect<
-    { readonly planMode: boolean; readonly changed: boolean },
-    PikeHostProtocolError
-  >;
+  readonly setDisabledSkills: (
+    disabledSkills: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyArray<string>, PikeHostProtocolError>;
   readonly switchBranch: (input: {
     readonly recordId?: string | null;
     readonly turnId?: string;
-    readonly stopBackgroundJobs?: boolean;
   }) => Effect.Effect<{ readonly activeCursor: string }, PikeHostProtocolError>;
   readonly forkSession: (input?: {
     readonly sourceLocator?: string;
@@ -743,8 +742,11 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
         prompt: input.prompt,
         reject_if_busy: input.rejectIfBusy ?? true,
       };
-      if (input.images && input.images.length > 0) {
-        params.images = input.images;
+      if (input.attachments && input.attachments.length > 0) {
+        params.attachments = input.attachments;
+      }
+      if (input.invokedSkills && input.invokedSkills.length > 0) {
+        params.invoked_skills = input.invokedSkills;
       }
       const raw = yield* sendRequest("submit_prompt", params);
       const data = yield* decodeData("submit_prompt", decodePikeSubmitPromptData, raw);
@@ -755,8 +757,11 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
     }),
     steerPrompt: Effect.fn("PikeHostProtocol.steerPrompt")(function* (input) {
       const params: Record<string, unknown> = { prompt: input.prompt };
-      if (input.images && input.images.length > 0) {
-        params.images = input.images;
+      if (input.attachments && input.attachments.length > 0) {
+        params.attachments = input.attachments;
+      }
+      if (input.invokedSkills && input.invokedSkills.length > 0) {
+        params.invoked_skills = input.invokedSkills;
       }
       const raw = yield* sendRequest("steer_prompt", params);
       const data = yield* decodeData("steer_prompt", decodePikeSubmitPromptData, raw);
@@ -809,21 +814,19 @@ const makePikeHostProtocolClient = Effect.fn("PikeHostProtocol.makeClient")(func
       };
     }),
     setSessionName: (name) => sendRequest("set_session_name", { name }).pipe(Effect.asVoid),
-    setPlanMode: Effect.fn("PikeHostProtocol.setPlanMode")(function* (planMode: boolean) {
-      const raw = yield* sendRequest("set_plan_mode", { plan_mode: planMode });
-      const data = yield* decodeData("set_plan_mode", decodePikeSetPlanModeData, raw);
-      return {
-        planMode: data.plan_mode,
-        changed: data.changed,
-      };
+    setDisabledSkills: Effect.fn("PikeHostProtocol.setDisabledSkills")(function* (
+      disabledSkills: ReadonlyArray<string>,
+    ) {
+      const raw = yield* sendRequest("set_disabled_skills", {
+        disabled_skills: [...disabledSkills],
+      });
+      const data = yield* decodeData("set_disabled_skills", decodePikeSetDisabledSkillsData, raw);
+      return data.disabled_skills;
     }),
     switchBranch: Effect.fn("PikeHostProtocol.switchBranch")(function* (input) {
       const params: Record<string, unknown> = {};
       if (input.recordId !== undefined) params.record_id = input.recordId;
       if (input.turnId !== undefined) params.turn_id = input.turnId;
-      if (input.stopBackgroundJobs !== undefined) {
-        params.stop_background_jobs = input.stopBackgroundJobs;
-      }
       const raw = yield* sendRequest("switch_branch", params);
       const data = yield* decodeData("switch_branch", decodePikeSwitchBranchData, raw);
       return { activeCursor: data.active_cursor };

@@ -22,7 +22,7 @@ import type {
 } from "./probeSchema.ts";
 
 const PIKE_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-type PikeThinkingLevel = (typeof PIKE_THINKING_LEVELS)[number];
+export type PikeThinkingLevel = (typeof PIKE_THINKING_LEVELS)[number];
 
 const PIKE_THINKING_LABELS: Readonly<Record<PikeThinkingLevel, string>> = {
   off: "Off",
@@ -67,7 +67,7 @@ export interface PikeOptionDefaults {
   readonly defaultCacheRetention: PikeCacheRetentionValue;
 }
 
-function isPikeThinkingLevel(value: string): value is PikeThinkingLevel {
+export function isPikeThinkingLevel(value: string): value is PikeThinkingLevel {
   return PIKE_THINKING_LEVELS.some((level) => level === value);
 }
 
@@ -75,7 +75,7 @@ function normalizeCodemode(value: string | undefined): PikeCodemodeValue {
   if (value === "on" || value === "only" || value === "off") {
     return value;
   }
-  return "off";
+  return "on";
 }
 
 function normalizeCacheRetention(value: string | undefined): PikeCacheRetentionValue {
@@ -313,14 +313,19 @@ function mapPikeSkill(skill: PikeProbeSkillWire): ServerProviderSkill | undefine
   const path = skill.file_path.trim();
   if (name.length === 0 || path.length === 0) return undefined;
   const description = skill.description.trim();
+  const displayName = skill.display_name?.trim();
+  const shortDescription = skill.short_description?.trim();
   const scope = skill.scope.trim();
   return {
     name,
     path,
     enabled: true,
     ...(description.length > 0 ? { description } : {}),
+    ...(displayName && displayName.length > 0 ? { displayName } : {}),
+    ...(shortDescription && shortDescription.length > 0 ? { shortDescription } : {}),
     ...(scope.length > 0 ? { scope } : {}),
     ...(skill.disable_model_invocation ? { userInvocationOnly: true } : {}),
+    ...(skill.user_invocable === false ? { userInvocable: false } : {}),
   };
 }
 
@@ -330,7 +335,7 @@ function mapPikeSlashCommand(
   const name = command.name.trim();
   if (name.length === 0) return undefined;
   const description = command.description.trim();
-  const hint = command.argument_hint?.trim();
+  const hint = command.input_hint?.trim();
   return {
     name,
     ...(description.length > 0 ? { description } : {}),

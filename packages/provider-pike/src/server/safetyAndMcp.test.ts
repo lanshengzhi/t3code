@@ -28,6 +28,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import {
   decodeProviderReplayNdjson,
@@ -46,11 +47,7 @@ import * as Stream from "effect/Stream";
 
 import { PikeSettings } from "../settings.ts";
 import { PikeMcpAuthRefreshError, makePikeAdapterV2 } from "./adapter.ts";
-import {
-  PIKE_T3_PLAN_MODE_ALLOWED_TOOLS,
-  buildPikeExecutionPolicySpec,
-  buildToolPolicyRule,
-} from "./safety.ts";
+import { buildPikeExecutionPolicySpec, resolvePikeNativeAttachments } from "./safety.ts";
 
 const decodePikeSettings = Schema.decodeSync(PikeSettings);
 const PIKE_INSTANCE_ID = ProviderInstanceId.make("pike");
@@ -386,13 +383,9 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           runtimePolicy: initialPolicy,
         });
 
-        // Verify initial daemon_attach carried approval_required + deduplicated extra_roots (excluding cwd) + t3-code read-only rule.
-        const expectedT3PlanModeToolRules = Object.fromEntries(
-          PIKE_T3_PLAN_MODE_ALLOWED_TOOLS.map((toolName) => [
-            toolName,
-            { allow_in_plan_mode: true },
-          ]),
-        );
+        // Verify initial daemon_attach carried approval_required + deduplicated extra_roots (excluding cwd) + attachments extra_read_roots + t3-code read-only rule.
+        const host = yield* ProviderHost.ProviderHost;
+        const attachmentsDir = host.paths.attachmentsDir;
 
         const attachFrame = seenFrames.find((f) => f.command === "daemon_attach");
         assert.isDefined(attachFrame);
@@ -403,8 +396,9 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         assert.deepStrictEqual(attachSpec.execution_policy, {
           preset: "approval_required",
           extra_roots: [extraRoot],
+          extra_read_roots: [attachmentsDir],
           mcp_server_rules: {
-            "t3-code": { read_only: "allow", tool_rules: expectedT3PlanModeToolRules },
+            "t3-code": { read_only: "allow" },
           },
         });
 
@@ -509,33 +503,32 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
           {
             preset: "auto_accept_edits",
             extra_roots: [extraRoot],
+            extra_read_roots: [attachmentsDir],
             mcp_server_rules: {
               "t3-code": {
                 read_only: "allow",
                 mutating: "allow",
-                tool_rules: expectedT3PlanModeToolRules,
               },
             },
           },
           {
             preset: "full_access",
-            mcp_server_rules: {
-              "t3-code": { tool_rules: expectedT3PlanModeToolRules },
-            },
+            extra_read_roots: [attachmentsDir],
           },
           {
             preset: "approval_required",
+            extra_read_roots: [attachmentsDir],
             mcp_server_rules: {
-              "t3-code": { read_only: "allow", tool_rules: expectedT3PlanModeToolRules },
+              "t3-code": { read_only: "allow" },
             },
           },
           {
             preset: "auto_accept_edits",
+            extra_read_roots: [attachmentsDir],
             mcp_server_rules: {
               "t3-code": {
                 read_only: "allow",
                 mutating: "allow",
-                tool_rules: expectedT3PlanModeToolRules,
               },
             },
           },
@@ -2296,51 +2289,25 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
       }).pipe(Effect.provide(makeTestLayer())),
   );
 
-  it("scopes allow_in_plan_mode per-tool on t3-code mcp_server_rules while denying mutating tools and preserving M1 wire JSON shape when unset/false", () => {
-    const policy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+  it("builds execution_policy with deduplicated extra_read_roots, omits mcp_server_rules on full_access, and resolves native image/PDF attachments", () => {
+    const fullAccessPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
       runtimeMode: "full-access",
       interactionMode: "default",
       cwd: "/tmp/ws",
+      workspace: {
+        folders: [],
+        extraRoots: ["/tmp/extra-rw"],
+      },
     });
 
-    const built = buildPikeExecutionPolicySpec(policy);
-    const t3Rule = built.mcp_server_rules?.["t3-code"];
-    assert.isDefined(t3Rule);
-    // Must NOT set blanket allow_in_plan_mode on the t3-code server rule.
-    assert.isUndefined(t3Rule?.allow_in_plan_mode);
-    // Read-only / inspection t3-code tools are explicitly allowed in Plan Mode.
-    for (const safeTool of [
-      "orchestrator_capabilities",
-      "task_status",
-      "tool_search",
-      "t3_thread_read",
-      "t3_project_list",
-      "t3_project_read",
-      "t3_worktree_status",
-      "t3_worktree_list",
-      "t3_environment_links",
-    ]) {
-      assert.deepStrictEqual(t3Rule?.tool_rules?.[safeTool], { allow_in_plan_mode: true });
-    }
-    // Mutating t3-code tools must NOT be exempted in Plan Mode.
-    for (const mutatingTool of [
-      "delegate_task",
-      "create_threads",
-      "t3_thread_send",
-      "t3_project_create",
-      "t3_project_delete",
-      "pull_request_merge",
-      "t3_mcp_server_update",
-      "schedule_task",
-    ]) {
-      assert.isUndefined(t3Rule?.tool_rules?.[mutatingTool]);
-    }
-
-    // When allowPlanModeExemptions is false, preserve exact M1 wire JSON shape.
     assert.deepStrictEqual(
-      buildPikeExecutionPolicySpec(policy, undefined, { allowPlanModeExemptions: false }),
+      buildPikeExecutionPolicySpec(fullAccessPolicy, undefined, {
+        extraReadRoots: ["/tmp/ws", "/tmp/extra-rw", "/tmp/attachments", "/tmp/attachments"],
+      }),
       {
         preset: "full_access",
+        extra_roots: ["/tmp/extra-rw"],
+        extra_read_roots: ["/tmp/attachments"],
       },
     );
 
@@ -2350,21 +2317,33 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
       cwd: "/tmp/ws",
     });
     assert.deepStrictEqual(
-      buildPikeExecutionPolicySpec(approvalPolicy, undefined, { allowPlanModeExemptions: false }),
+      buildPikeExecutionPolicySpec(approvalPolicy, undefined, {
+        extraReadRoots: ["/tmp/attachments"],
+      }),
       {
         preset: "approval_required",
+        extra_read_roots: ["/tmp/attachments"],
         mcp_server_rules: {
           "t3-code": { read_only: "allow" },
         },
       },
     );
 
-    // Per-tool rule helper emits plain string for M1 when allowInPlanMode is unset/false.
-    assert.strictEqual(buildToolPolicyRule("allow"), "allow");
-    assert.strictEqual(buildToolPolicyRule("allow", false), "allow");
-    assert.deepStrictEqual(buildToolPolicyRule("allow", true), {
-      disposition: "allow",
-      allow_in_plan_mode: true,
-    });
+    const resolved = resolvePikeNativeAttachments(
+      [
+        { type: "image", id: "img-1", name: "photo.jpg", mimeType: "image/jpg", sizeBytes: 12 },
+        { type: "image", id: "img-2", name: "shot.png", mimeType: "image/png", sizeBytes: 34 },
+        { type: "file", id: "pdf-1", name: "spec.pdf", mimeType: "application/pdf", sizeBytes: 56 },
+        { type: "file", id: "txt-1", name: "notes.txt", mimeType: "text/plain", sizeBytes: 78 },
+        { type: "image", id: "missing", name: "gone.png", mimeType: "image/png", sizeBytes: 1 },
+      ],
+      (att) => (att.id === "missing" ? null : `/tmp/attachments/${att.name}`),
+    );
+
+    assert.deepStrictEqual(resolved, [
+      { path: "/tmp/attachments/photo.jpg", mime_type: "image/jpeg", filename: "photo.jpg" },
+      { path: "/tmp/attachments/shot.png", mime_type: "image/png", filename: "shot.png" },
+      { path: "/tmp/attachments/spec.pdf", mime_type: "application/pdf", filename: "spec.pdf" },
+    ]);
   });
 });

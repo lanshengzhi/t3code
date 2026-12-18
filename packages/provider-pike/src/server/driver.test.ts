@@ -97,7 +97,7 @@ describe("PikeDriver", () => {
           "full-access",
         ]);
         assert.strictEqual(snapshot.supportsConversationRollback, true);
-        assert.strictEqual(snapshot.supportsTextGeneration, false);
+        assert.strictEqual(snapshot.supportsTextGeneration, true);
         assert.deepStrictEqual(
           snapshot.models.map((m) => ({ slug: m.slug, isDefault: m.isDefault })),
           [
@@ -128,12 +128,12 @@ describe("PikeDriver", () => {
         assert.strictEqual(capabilities.turns.activeSteeringDuringCompaction, true);
         assert.strictEqual(capabilities.identity.nativeTurnIds, "strong");
         assert.strictEqual(capabilities.subagents.supportsSubagents, false);
-        assert.strictEqual(capabilities.streaming.streamsPlanText, true);
-        assert.strictEqual(capabilities.planning.emitsPlanUpdated, true);
-        assert.strictEqual(capabilities.planning.emitsTodoList, true);
-        assert.strictEqual(capabilities.planning.emitsProposedPlan, true);
-        assert.strictEqual(capabilities.planning.planDeltasHaveItemIds, true);
-        assert.strictEqual(capabilities.planning.supportsStructuredQuestions, true);
+        assert.strictEqual(capabilities.streaming.streamsPlanText, false);
+        assert.strictEqual(capabilities.planning.emitsPlanUpdated, false);
+        assert.strictEqual(capabilities.planning.emitsTodoList, false);
+        assert.strictEqual(capabilities.planning.emitsProposedPlan, false);
+        assert.strictEqual(capabilities.planning.planDeltasHaveItemIds, false);
+        assert.strictEqual(capabilities.planning.supportsStructuredQuestions, false);
         assert.strictEqual(capabilities.threads.canForkThread, true);
         assert.strictEqual(capabilities.threads.canForkFromTurn, true);
         assert.strictEqual(capabilities.threads.canForkWhileSourceRunning, true);
@@ -145,7 +145,7 @@ describe("PikeDriver", () => {
         assert.strictEqual(capabilities.checkpointing.providerRollbackReturnsSnapshot, true);
         assert.strictEqual(capabilities.checkpointing.providerCanReadConversationSnapshot, true);
 
-        // M1 text generation fails cleanly with TextGenerationError
+        // Fake binary only handles `probe --json` (not `generate --json`), so textGeneration fails cleanly with TextGenerationError.
         const textGenExit = yield* Effect.exit(
           instance.textGeneration.generateCommitMessage({
             cwd: tempDir,
@@ -174,14 +174,7 @@ describe("PikeDriver", () => {
         const m1Probe = {
           ...fixture05,
           capabilities: fixture05.capabilities.filter(
-            (c) =>
-              ![
-                "plan_mode",
-                "structured_questions",
-                "branch_rollback",
-                "fork_session",
-                "context_handoff",
-              ].includes(c),
+            (c) => !["branch_rollback", "fork_session", "context_handoff"].includes(c),
           ),
         };
 
@@ -426,6 +419,7 @@ describe("PikeDriver", () => {
         const server = yield* Effect.acquireRelease(
           Effect.callback<NodeNet.Server>((resume) => {
             const srv = NodeNet.createServer((socket) => {
+              socket.on("error", () => {});
               let buffer = "";
               socket.on("data", (chunk) => {
                 buffer += chunk.toString("utf8");
@@ -436,6 +430,7 @@ describe("PikeDriver", () => {
                   const req = JSON.parse(raw) as Record<string, unknown>;
                   seenRequests.push(req);
                   const id = req.id;
+                  if (socket.destroyed) continue;
                   if (req.command === "daemon_probe") {
                     socket.write(JSON.stringify({ ...probeFrame, id }) + "\n");
                   } else if (req.command === "daemon_workspace_snapshot") {
@@ -471,7 +466,7 @@ describe("PikeDriver", () => {
         assert.deepStrictEqual(undecided.skills, []);
         assert.deepStrictEqual(
           undecided.slashCommands.map((cmd) => cmd.name),
-          ["plan", "compact"],
+          ["compact", "trust", "reload"],
         );
 
         // Second call -> trusted workspace (skills, builtin + project slashCommands, workspaceModels)
@@ -479,7 +474,7 @@ describe("PikeDriver", () => {
         assert.strictEqual(trusted.skills.length, 1);
         assert.deepStrictEqual(
           trusted.slashCommands.map((cmd) => cmd.name),
-          ["plan", "compact", "audit", "skill:repo-skill"],
+          ["compact", "trust", "reload", "audit"],
         );
         assert.isDefined(trusted.workspaceModels);
         assert.deepStrictEqual(

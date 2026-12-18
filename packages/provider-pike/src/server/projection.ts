@@ -1,14 +1,12 @@
 import {
   NonNegativeInt,
-  PlanId,
   PositiveInt,
   RuntimeRequestId,
-  TrimmedNonEmptyString,
   type MessageId,
   type NodeId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
-  type OrchestrationV2PlanStep,
+  type OrchestrationV2FileChangeDetail,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderFailureClass,
   type OrchestrationV2ProviderRef,
@@ -17,7 +15,6 @@ import {
   type OrchestrationV2ProviderTurnTokenUsage,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2TurnItem,
-  type OrchestrationV2UserInputQuestion,
   type ProviderApprovalDecision,
   type ProviderApprovalOption,
   type ProviderApprovalPushHooks,
@@ -37,18 +34,16 @@ import * as Schema from "effect/Schema";
 
 import {
   PikeConversationRecordWire,
-  decodePikeStructuredQuestionResolution,
   type PikeContextOccupancyWire,
   type PikeReadModelPatchWire,
   type PikeReadModelSnapshotWire,
   type PikeReadResourcesWire,
-  type PikeStructuredQuestionPayloadWire,
   type PikeTurnBilledUsageWire,
   type PikeTurnTelemetryWire,
 } from "./hostProtocolSchema.ts";
+import type { PikeProbeSkillWire } from "./probeSchema.ts";
 import {
   decodePikeMcpElicitationPayload,
-  decodePikeStructuredQuestionPayload,
   decodePikeToolApprovalPayload,
   describeToolApproval,
   formatUndecidedProjectTrustNotice,
@@ -210,33 +205,6 @@ function mapBilledUsageToTurnTokenUsage(
   };
 }
 
-const FIRST_CLASS_PLANNING_TOOLS: ReadonlySet<string> = new Set([
-  "update_todo",
-  "propose_plan",
-  "ask_user",
-]);
-
-interface ProposedPlanState {
-  readonly nativePlanId: string;
-  readonly planId: PlanId;
-  readonly itemId: TurnItemId;
-  readonly nodeId: NodeId;
-  readonly ordinal: number;
-  readonly startedAt: DateTime.Utc;
-  title: string | null;
-  markdown: string;
-  streaming: boolean;
-}
-
-interface TodoListState {
-  readonly nativeItemId: string;
-  readonly planId: PlanId;
-  readonly itemId: TurnItemId;
-  readonly nodeId: NodeId;
-  readonly ordinal: number;
-  readonly startedAt: DateTime.Utc;
-}
-
 interface StreamingToolState {
   readonly toolCallId: string;
   toolName: string;
@@ -298,10 +266,7 @@ export interface ActivePikeTurnContext {
     text: string;
   } | null;
   readonly tools: Map<string, StreamingToolState>;
-  readonly suppressedToolCallIds: Set<string>;
   readonly toolCallIdByIndex: Map<number, string>;
-  readonly proposedPlans: Map<string, ProposedPlanState>;
-  todoList: TodoListState | null;
   readonly pendingSteers: Array<PendingSteerEntry>;
   latestContextOccupancy: PikeContextOccupancyWire | undefined;
   latestBilledUsage: PikeTurnBilledUsageWire | undefined;
@@ -311,23 +276,18 @@ export interface PendingPikeInteraction {
   readonly requestId: RuntimeRequestId;
   readonly hostRequestId?: string;
   readonly interactionId: string;
-  readonly kind: "tool_approval" | "mcp_elicitation" | "structured_question";
+  readonly kind: "tool_approval" | "mcp_elicitation";
   readonly threadId: ThreadId;
   readonly node: OrchestrationV2ExecutionNode;
-  readonly turnItem: Extract<
-    OrchestrationV2TurnItem,
-    { type: "approval_request" | "user_input_request" }
-  >;
+  readonly turnItem: Extract<OrchestrationV2TurnItem, { type: "approval_request" }>;
   readonly runtimeRequest: OrchestrationV2RuntimeRequest;
   readonly toolApprovalPayload?: PikeToolApprovalPayloadWire;
   readonly mcpElicitationPayload?: PikeMcpElicitationPayloadWire;
-  readonly structuredQuestionPayload?: PikeStructuredQuestionPayloadWire;
   readonly ownT3ApprovalMessage?: string;
 }
 
 export interface PikeProjectionState {
   hasCommittedGenesis: boolean;
-  planMode: boolean;
   activeModel: string;
   autoCompactionEnabled: boolean;
   sessionLocator: string;
@@ -335,6 +295,8 @@ export interface PikeProjectionState {
   cwd: string;
   retainedTurnIds: Set<string>;
   contextWindowByModel: Map<string, number>;
+  skillsByName: Map<string, PikeProbeSkillWire>;
+  disabledSkills: Set<string>;
   providerThread: OrchestrationV2ProviderThread | null;
   activeTurn: ActivePikeTurnContext | null;
   readonly pendingInteractionsByRequestId: Map<string, PendingPikeInteraction>;
@@ -382,7 +344,6 @@ export class PikeTurnProjector {
     }
     this.state = {
       hasCommittedGenesis: input.initialSnapshot.has_committed_genesis,
-      planMode: input.initialSnapshot.plan_mode ?? false,
       activeModel: input.initialSnapshot.model,
       autoCompactionEnabled: input.initialSnapshot.auto_compaction_enabled,
       sessionLocator: input.initialSnapshot.session_locator,
@@ -390,6 +351,8 @@ export class PikeTurnProjector {
       cwd: input.initialSnapshot.cwd,
       retainedTurnIds: retained,
       contextWindowByModel: contextWindows,
+      skillsByName: new Map(),
+      disabledSkills: new Set(),
       providerThread: null,
       activeTurn: null,
       pendingInteractionsByRequestId: new Map(),
@@ -397,6 +360,24 @@ export class PikeTurnProjector {
       requestIdByHostRequestId: new Map(),
       emittedTrustNoticeKeys: new Set(),
     };
+    this.syncResourcesState(input.initialSnapshot.resources);
+  }
+
+  private syncResourcesState(resources: PikeReadResourcesWire): void {
+    this.state.skillsByName.clear();
+    for (const skill of resources.skills) {
+      const name = skill.name.trim();
+      if (name.length > 0) {
+        this.state.skillsByName.set(name, skill);
+      }
+    }
+    this.state.disabledSkills.clear();
+    for (const name of resources.disabled_skills ?? []) {
+      const trimmed = name.trim();
+      if (trimmed.length > 0) {
+        this.state.disabledSkills.add(trimmed);
+      }
+    }
   }
 
   emitInitialNotices(now: DateTime.Utc): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
@@ -516,7 +497,7 @@ export class PikeTurnProjector {
     readonly hostRequestId?: string;
     readonly interactionId: string;
     readonly kind: PendingPikeInteraction["kind"];
-    readonly nodeKind: "approval_request" | "user_input_request";
+    readonly nodeKind: "approval_request";
     readonly requestKind: OrchestrationV2RuntimeRequest["kind"];
     readonly supportsFeedback?: boolean;
     readonly deriveIds: (nativeId: string) => {
@@ -535,10 +516,7 @@ export class PikeTurnProjector {
     }) => PendingPikeInteraction["turnItem"];
     readonly payloadFields?: Pick<
       PendingPikeInteraction,
-      | "toolApprovalPayload"
-      | "mcpElicitationPayload"
-      | "structuredQuestionPayload"
-      | "ownT3ApprovalMessage"
+      "toolApprovalPayload" | "mcpElicitationPayload" | "ownT3ApprovalMessage"
     >;
     readonly now: DateTime.Utc;
   }): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
@@ -723,62 +701,6 @@ export class PikeTurnProjector {
     });
   }
 
-  openStructuredQuestionInteraction(input: {
-    readonly requestId: RuntimeRequestId;
-    readonly providerSessionId: ProviderSessionId;
-    readonly fallbackThreadId: ThreadId;
-    readonly hostRequestId?: string;
-    readonly interactionId: string;
-    readonly title: string;
-    readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
-    readonly structuredQuestionPayload: PikeStructuredQuestionPayloadWire;
-    readonly now: DateTime.Utc;
-  }): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
-    return this.registerOpenedInteraction({
-      requestId: input.requestId,
-      providerSessionId: input.providerSessionId,
-      fallbackThreadId: input.fallbackThreadId,
-      ...(input.hostRequestId !== undefined ? { hostRequestId: input.hostRequestId } : {}),
-      interactionId: input.interactionId,
-      kind: "structured_question",
-      nodeKind: "user_input_request",
-      requestKind: "user_input",
-      deriveIds: (nativeId) => ({
-        nodeId: this.idAllocator.derive.nodeFromProviderItem({
-          driver: this.driver,
-          nativeItemId: nativeId,
-        }),
-        itemId: this.idAllocator.derive.turnItemFromProviderItem({
-          driver: this.driver,
-          nativeItemId: nativeId,
-        }),
-      }),
-      buildTurnItem: (ctx) => ({
-        id: ctx.itemId,
-        threadId: ctx.threadId,
-        runId: ctx.runId,
-        nodeId: ctx.nodeId,
-        providerThreadId: ctx.providerThreadId,
-        providerTurnId: ctx.providerTurnId,
-        nativeItemRef: ctx.nativeItemRef,
-        parentItemId: null,
-        ordinal: ctx.ordinal,
-        status: "waiting",
-        title: input.title,
-        startedAt: input.now,
-        completedAt: null,
-        updatedAt: input.now,
-        type: "user_input_request",
-        requestId: input.requestId,
-        questions: [...input.questions],
-      }),
-      payloadFields: {
-        structuredQuestionPayload: input.structuredQuestionPayload,
-      },
-      now: input.now,
-    });
-  }
-
   resolveInteractionLocally(
     requestId: RuntimeRequestId,
     input: Pick<
@@ -790,41 +712,6 @@ export class PikeTurnProjector {
     const pending = this.state.pendingInteractionsByRequestId.get(String(requestId));
     if (pending === undefined) return [];
     this.deletePendingInteraction(pending);
-
-    if (pending.kind === "structured_question") {
-      const isCancelled = input.decision === "cancel" || input.answers === undefined;
-      const itemStatus = isCancelled ? ("cancelled" as const) : ("completed" as const);
-      const reqStatus = isCancelled ? ("cancelled" as const) : ("resolved" as const);
-      return [
-        {
-          type: "node.updated",
-          driver: this.driver,
-          node: { ...pending.node, status: itemStatus, completedAt: now },
-        },
-        {
-          type: "turn_item.updated",
-          driver: this.driver,
-          turnItem: {
-            ...pending.turnItem,
-            status: itemStatus,
-            completedAt: now,
-            updatedAt: now,
-          },
-        },
-        {
-          type: "runtime_request.updated",
-          driver: this.driver,
-          threadId: pending.threadId,
-          runtimeRequest: {
-            ...pending.runtimeRequest,
-            status: reqStatus,
-            resolvedAt: now,
-            ...(input.decision !== undefined ? { decision: input.decision } : {}),
-            ...(input.answers !== undefined ? { answers: input.answers } : {}),
-          },
-        },
-      ];
-    }
 
     const decision: ProviderApprovalDecision = input.decision ?? "cancel";
     const itemStatus = decision === "cancel" ? ("cancelled" as const) : ("completed" as const);
@@ -988,10 +875,7 @@ export class PikeTurnProjector {
       activeReasoning: null,
       activeAssistant: null,
       tools: new Map(),
-      suppressedToolCallIds: new Set(),
       toolCallIdByIndex: new Map(),
-      proposedPlans: new Map(),
-      todoList: null,
       pendingSteers: [],
       latestContextOccupancy: undefined,
       latestBilledUsage: undefined,
@@ -1036,52 +920,6 @@ export class PikeTurnProjector {
     if (this.state.activeTurn?.runId === runId) {
       this.state.activeTurn = null;
     }
-  }
-
-  completeImmediateTurn(now: DateTime.Utc): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
-    const turn = this.state.activeTurn;
-    if (turn === null) return [];
-    this.state.activeTurn = null;
-
-    const finalTurn: OrchestrationV2ProviderTurn = {
-      ...turn.providerTurn,
-      status: "completed",
-      completedAt: now,
-    };
-    const events: Array<ProviderAdapter.ProviderAdapterEvent> = [
-      {
-        type: "provider_turn.updated",
-        driver: this.driver,
-        threadId: turn.threadId,
-        providerTurn: finalTurn,
-      },
-    ];
-    if (this.state.providerThread !== null) {
-      const updatedThread: OrchestrationV2ProviderThread = {
-        ...this.state.providerThread,
-        status: "idle",
-        updatedAt: now,
-      };
-      this.state.providerThread = updatedThread;
-      events.push({
-        type: "provider_thread.updated",
-        driver: this.driver,
-        providerThread: updatedThread,
-        retainedNativeTurnIds: [...this.state.retainedTurnIds],
-      });
-    }
-    events.push({
-      type: "turn.terminal",
-      driver: this.driver,
-      providerThreadId: turn.providerThread.id,
-      providerTurnId: finalTurn.id,
-      runOrdinal: PositiveInt.make(Math.max(1, turn.runOrdinal)),
-      status: "completed",
-      failure: null,
-      threadDisposition: "reusable",
-    });
-    this.hooks.onTurnSettled?.();
-    return events;
   }
 
   registerPendingSteer(input: {
@@ -1136,9 +974,7 @@ export class PikeTurnProjector {
       this.state.sessionLocator = snapshot.session_locator.trim();
     }
     this.state.autoCompactionEnabled = snapshot.auto_compaction_enabled;
-    if (snapshot.plan_mode !== undefined) {
-      this.state.planMode = snapshot.plan_mode;
-    }
+    this.syncResourcesState(snapshot.resources);
     for (const tid of snapshot.retained_turn_ids ?? []) {
       if (tid.trim().length > 0) this.state.retainedTurnIds.add(tid.trim());
     }
@@ -1302,14 +1138,6 @@ export class PikeTurnProjector {
         if (explicitId.length > 0) {
           turn.toolCallIdByIndex.set(patch.index, explicitId);
         }
-        const deltaName = patch.name?.trim() ?? "";
-        if (
-          FIRST_CLASS_PLANNING_TOOLS.has(deltaName) ||
-          turn.suppressedToolCallIds.has(toolCallId)
-        ) {
-          turn.suppressedToolCallIds.add(toolCallId);
-          return [];
-        }
         let state = turn.tools.get(toolCallId);
         const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         if (state === undefined) {
@@ -1356,14 +1184,6 @@ export class PikeTurnProjector {
         const turn = this.state.activeTurn;
         if (turn === null) return [];
         const toolCallId = patch.tool.tool_call_id.trim();
-        const startedToolName = patch.tool.tool_name.trim();
-        if (
-          FIRST_CLASS_PLANNING_TOOLS.has(startedToolName) ||
-          turn.suppressedToolCallIds.has(toolCallId)
-        ) {
-          turn.suppressedToolCallIds.add(toolCallId);
-          return [];
-        }
         let state = turn.tools.get(toolCallId);
         const events: Array<ProviderAdapter.ProviderAdapterEvent> = [];
         if (state === undefined) {
@@ -1429,14 +1249,6 @@ export class PikeTurnProjector {
         const turn = this.state.activeTurn;
         if (turn === null) return [];
         const toolCallId = patch.tool_call_id.trim();
-        const completedToolName = patch.record.tool_name?.trim() ?? "";
-        if (
-          FIRST_CLASS_PLANNING_TOOLS.has(completedToolName) ||
-          turn.suppressedToolCallIds.has(toolCallId)
-        ) {
-          turn.suppressedToolCallIds.add(toolCallId);
-          return [];
-        }
         let state = turn.tools.get(toolCallId);
         if (state === undefined) {
           const itemId = this.idAllocator.derive.turnItemFromProviderItem({
@@ -1621,243 +1433,22 @@ export class PikeTurnProjector {
         if (pending === undefined) return [];
         this.deletePendingInteraction(pending);
         const normalizedReason = patch.reason.trim().toLowerCase();
-        const decodedSq =
-          pending.kind === "structured_question" && patch.resolution !== undefined
-            ? decodePikeStructuredQuestionResolution(patch.resolution)
-            : { _tag: "None" as const };
         const status =
           normalizedReason === "interrupted" ||
           normalizedReason === "cancelled" ||
-          normalizedReason === "disconnected" ||
-          (decodedSq._tag === "Some" && decodedSq.value.outcome === "cancelled")
+          normalizedReason === "disconnected"
             ? ("cancelled" as const)
             : ("resolved" as const);
-        let answers: Record<string, unknown> | undefined;
-        if (decodedSq._tag === "Some" && decodedSq.value.answers !== undefined) {
-          const mapped: Record<string, unknown> = {};
-          for (const entry of decodedSq.value.answers) {
-            if (entry.custom_text !== undefined && entry.selected_values.length === 0) {
-              mapped[entry.question_id] = entry.custom_text;
-            } else if (entry.selected_values.length === 1 && entry.custom_text === undefined) {
-              mapped[entry.question_id] = entry.selected_values[0];
-            } else {
-              mapped[entry.question_id] = entry.selected_values;
-            }
-          }
-          answers = mapped;
-        }
-        return this.buildSettledInteractionEvents(pending, status, now, answers);
+        return this.buildSettledInteractionEvents(pending, status, now);
       }
 
       case "resources_reloaded": {
+        this.syncResourcesState(patch.resources);
         return this.emitTrustNoticeIfNeeded(this.state.cwd, patch.resources, now);
       }
 
       case "run_finished": {
         return this.finishTurn(patch, now);
-      }
-
-      case "plan_mode_changed": {
-        this.state.planMode = patch.plan_mode;
-        return [];
-      }
-
-      case "todo_list_updated": {
-        const turn = this.state.activeTurn;
-        if (turn === null) return [];
-        if (turn.todoList === null) {
-          const nativeItemId = `${turn.nativeTurnId ?? turn.providerTurn.id}:todo_list`;
-          const itemId = this.idAllocator.derive.turnItemFromProviderItem({
-            driver: this.driver,
-            nativeItemId,
-          });
-          const nodeId = this.idAllocator.derive.nodeFromProviderItem({
-            driver: this.driver,
-            nativeItemId,
-          });
-          const planId = PlanId.make(
-            String(
-              this.idAllocator.derive.turnItemFromProviderItem({
-                driver: this.driver,
-                nativeItemId: `plan:${nativeItemId}`,
-              }),
-            ),
-          );
-          const ordinal = turn.nextOrdinal;
-          turn.nextOrdinal += 1;
-          turn.todoList = {
-            nativeItemId,
-            planId,
-            itemId,
-            nodeId,
-            ordinal,
-            startedAt: now,
-          };
-        }
-        const todoState = turn.todoList;
-        const steps: Array<OrchestrationV2PlanStep> = patch.items.map((item, index) => {
-          const trimmedId = item.id?.trim();
-          const trimmedText = item.text.trim();
-          return {
-            id: TrimmedNonEmptyString.make(
-              trimmedId && trimmedId.length > 0 ? trimmedId : `todo-${index + 1}`,
-            ),
-            text: TrimmedNonEmptyString.make(
-              trimmedText.length > 0 ? trimmedText : `Task ${index + 1}`,
-            ),
-            status: item.status === "in_progress" ? "running" : item.status,
-          };
-        });
-        const allCompleted = steps.length > 0 && steps.every((step) => step.status === "completed");
-        const explanation =
-          patch.explanation !== undefined && patch.explanation.trim().length > 0
-            ? patch.explanation.trim()
-            : undefined;
-        return [
-          this.makeNodeEvent(
-            turn,
-            todoState.nodeId,
-            "todo_list",
-            "completed",
-            todoState.nativeItemId,
-            todoState.startedAt,
-            now,
-          ),
-          {
-            type: "plan.updated",
-            driver: this.driver,
-            plan: {
-              id: todoState.planId,
-              threadId: turn.threadId,
-              runId: turn.runId,
-              nodeId: todoState.nodeId,
-              status: allCompleted ? "completed" : "active",
-              kind: "todo_list",
-              steps,
-              ...(explanation !== undefined ? { explanation } : {}),
-            },
-          },
-          {
-            type: "turn_item.updated",
-            driver: this.driver,
-            turnItem: {
-              id: todoState.itemId,
-              threadId: turn.threadId,
-              runId: turn.runId,
-              nodeId: todoState.nodeId,
-              providerThreadId: turn.providerThread.id,
-              providerTurnId: turn.providerTurn.id,
-              nativeItemRef: this.strongRef(todoState.nativeItemId),
-              parentItemId: null,
-              ordinal: todoState.ordinal,
-              status: "completed",
-              title: "Tasks",
-              startedAt: todoState.startedAt,
-              completedAt: now,
-              updatedAt: now,
-              type: "todo_list",
-              planId: todoState.planId,
-              steps,
-              ...(explanation !== undefined ? { explanation } : {}),
-            },
-          },
-        ];
-      }
-
-      case "proposed_plan_delta":
-      case "proposed_plan_committed": {
-        const turn = this.state.activeTurn;
-        if (turn === null) return [];
-        const nativePlanId = patch.plan_id.trim() || `${turn.providerTurn.id}:plan`;
-        let planState = turn.proposedPlans.get(nativePlanId);
-        if (planState === undefined) {
-          const itemId = this.idAllocator.derive.turnItemFromProviderItem({
-            driver: this.driver,
-            nativeItemId: nativePlanId,
-          });
-          const nodeId = this.idAllocator.derive.nodeFromProviderItem({
-            driver: this.driver,
-            nativeItemId: nativePlanId,
-          });
-          const planId = PlanId.make(
-            String(
-              this.idAllocator.derive.turnItemFromProviderItem({
-                driver: this.driver,
-                nativeItemId: `plan:${nativePlanId}`,
-              }),
-            ),
-          );
-          const ordinal = turn.nextOrdinal;
-          turn.nextOrdinal += 1;
-          planState = {
-            nativePlanId,
-            planId,
-            itemId,
-            nodeId,
-            ordinal,
-            startedAt: now,
-            title: null,
-            markdown: "",
-            streaming: true,
-          };
-          turn.proposedPlans.set(nativePlanId, planState);
-        }
-        const trimmedTitle = patch.title?.trim();
-        if (trimmedTitle && trimmedTitle.length > 0) {
-          planState.title = trimmedTitle;
-        }
-        planState.markdown = patch.plan_markdown;
-        planState.streaming = patch.streaming;
-        const itemStatus = patch.streaming ? ("running" as const) : ("completed" as const);
-        const completedAt = patch.streaming ? null : now;
-        return [
-          this.makeNodeEvent(
-            turn,
-            planState.nodeId,
-            "plan",
-            itemStatus,
-            nativePlanId,
-            planState.startedAt,
-            completedAt,
-          ),
-          {
-            type: "plan.updated",
-            driver: this.driver,
-            plan: {
-              id: planState.planId,
-              threadId: turn.threadId,
-              runId: turn.runId,
-              nodeId: planState.nodeId,
-              status: patch.streaming ? "draft" : "active",
-              kind: "proposed_plan",
-              markdown: planState.markdown,
-            },
-          },
-          {
-            type: "turn_item.updated",
-            driver: this.driver,
-            turnItem: {
-              id: planState.itemId,
-              threadId: turn.threadId,
-              runId: turn.runId,
-              nodeId: planState.nodeId,
-              providerThreadId: turn.providerThread.id,
-              providerTurnId: turn.providerTurn.id,
-              nativeItemRef: this.strongRef(nativePlanId),
-              parentItemId: null,
-              ordinal: planState.ordinal,
-              status: itemStatus,
-              title: planState.title,
-              startedAt: planState.startedAt,
-              completedAt,
-              updatedAt: now,
-              type: "proposed_plan",
-              planId: planState.planId,
-              markdown: planState.markdown,
-              streaming: planState.streaming,
-            },
-          },
-        ];
       }
 
       case "compaction_started": {
@@ -2027,8 +1618,8 @@ export class PikeTurnProjector {
       }
 
       case "branch_switched": {
-        if (patch.plan_mode !== undefined) {
-          this.state.planMode = patch.plan_mode;
+        if (patch.model !== undefined && patch.model.trim().length > 0) {
+          this.state.activeModel = patch.model.trim();
         }
         if (patch.active_cursor.trim().length === 0 && patch.lineage.length === 0) {
           this.state.hasCommittedGenesis = false;
@@ -2229,58 +1820,6 @@ export class PikeTurnProjector {
         this.makeAssistantItemEvent(turn, turn.activeAssistant, itemStatus, false, now, now),
       );
       turn.activeAssistant = null;
-    }
-    for (const planState of turn.proposedPlans.values()) {
-      if (!planState.streaming) continue;
-      planState.streaming = false;
-      events.push(
-        this.makeNodeEvent(
-          turn,
-          planState.nodeId,
-          "plan",
-          itemStatus,
-          planState.nativePlanId,
-          planState.startedAt,
-          now,
-        ),
-        {
-          type: "plan.updated",
-          driver: this.driver,
-          plan: {
-            id: planState.planId,
-            threadId: turn.threadId,
-            runId: turn.runId,
-            nodeId: planState.nodeId,
-            status: itemStatus === "completed" ? "active" : "draft",
-            kind: "proposed_plan",
-            markdown: planState.markdown,
-          },
-        },
-        {
-          type: "turn_item.updated",
-          driver: this.driver,
-          turnItem: {
-            id: planState.itemId,
-            threadId: turn.threadId,
-            runId: turn.runId,
-            nodeId: planState.nodeId,
-            providerThreadId: turn.providerThread.id,
-            providerTurnId: turn.providerTurn.id,
-            nativeItemRef: this.strongRef(planState.nativePlanId),
-            parentItemId: null,
-            ordinal: planState.ordinal,
-            status: itemStatus,
-            title: planState.title,
-            startedAt: planState.startedAt,
-            completedAt: now,
-            updatedAt: now,
-            type: "proposed_plan",
-            planId: planState.planId,
-            markdown: planState.markdown,
-            streaming: false,
-          },
-        },
-      );
     }
     for (const tool of turn.tools.values()) {
       if (tool.settled) continue;
@@ -2628,6 +2167,42 @@ export class PikeTurnProjector {
         typeof parsedArgs?.["path"] === "string" && parsedArgs["path"].trim().length > 0
           ? parsedArgs["path"].trim()
           : tool.toolName;
+      let oldStr: string | undefined;
+      let newStr: string | undefined;
+      if (tool.toolName === "edit") {
+        if (typeof parsedArgs?.["old_text"] === "string") {
+          oldStr = parsedArgs["old_text"];
+        } else if (typeof parsedArgs?.["oldText"] === "string") {
+          oldStr = parsedArgs["oldText"];
+        }
+        if (typeof parsedArgs?.["new_text"] === "string") {
+          newStr = parsedArgs["new_text"];
+        } else if (typeof parsedArgs?.["newText"] === "string") {
+          newStr = parsedArgs["newText"];
+        }
+        if (oldStr === undefined && newStr === undefined && Array.isArray(parsedArgs?.["edits"])) {
+          const edits = parsedArgs["edits"];
+          if (edits.length === 1 && typeof edits[0] === "object" && edits[0] !== null) {
+            const firstEdit = edits[0] as Record<string, unknown>;
+            if (typeof firstEdit["old_text"] === "string") {
+              oldStr = firstEdit["old_text"];
+            } else if (typeof firstEdit["oldText"] === "string") {
+              oldStr = firstEdit["oldText"];
+            }
+            if (typeof firstEdit["new_text"] === "string") {
+              newStr = firstEdit["new_text"];
+            } else if (typeof firstEdit["newText"] === "string") {
+              newStr = firstEdit["newText"];
+            }
+          }
+        }
+      } else if (typeof parsedArgs?.["content"] === "string") {
+        newStr = parsedArgs["content"];
+      }
+      const diffStr =
+        typeof parsedDetails?.["diff"] === "string" && parsedDetails["diff"].length > 0
+          ? parsedDetails["diff"]
+          : undefined;
       return {
         type: "turn_item.updated",
         driver: this.driver,
@@ -2635,14 +2210,39 @@ export class PikeTurnProjector {
           ...base,
           type: "file_change",
           fileName: filePath,
-          ...(typeof parsedArgs?.["old_text"] === "string"
-            ? { oldStr: parsedArgs["old_text"] }
-            : {}),
-          ...(typeof parsedArgs?.["new_text"] === "string"
-            ? { newStr: parsedArgs["new_text"] }
-            : {}),
+          ...(tool.toolName === "edit" ? { operation: "edit" as const } : {}),
+          ...(diffStr !== undefined ? { diffStr } : {}),
+          ...(oldStr !== undefined ? { oldStr } : {}),
+          ...(newStr !== undefined ? { newStr } : {}),
         },
       };
+    }
+
+    if (tool.toolName === "edit_many" && Array.isArray(parsedArgs?.["files"])) {
+      const changes: Array<OrchestrationV2FileChangeDetail> = [];
+      for (const rawEntry of parsedArgs["files"]) {
+        if (typeof rawEntry !== "object" || rawEntry === null) continue;
+        const entry = rawEntry as Record<string, unknown>;
+        const pathValue = typeof entry["path"] === "string" ? entry["path"].trim() : "";
+        if (pathValue.length === 0) continue;
+        const hasContent = typeof entry["content"] === "string";
+        changes.push({
+          operation: hasContent ? "create" : "edit",
+          path: pathValue,
+        });
+      }
+      if (changes.length > 0) {
+        return {
+          type: "turn_item.updated",
+          driver: this.driver,
+          turnItem: {
+            ...base,
+            type: "file_change",
+            fileName: changes[0]!.path,
+            changes,
+          },
+        };
+      }
     }
 
     if (tool.toolName === "find" || tool.toolName === "grep") {
@@ -2802,31 +2402,6 @@ function mapSnapshotPendingInteractions(input: {
           strength: "strong",
         },
         kind: "mcp-elicitation",
-        status: "pending",
-        responseCapability: {
-          type: "live",
-          providerSessionId: input.providerSessionId,
-        },
-        createdAt: input.now,
-        resolvedAt: null,
-      });
-    } else if (kind === "structured_question") {
-      const parsed = decodePikeStructuredQuestionPayload(payload);
-      if (parsed._tag === "None") continue;
-      const nodeId = input.idAllocator.derive.nodeFromProviderItem({
-        driver: input.driver,
-        nativeItemId: interactionId,
-      });
-      requests.push({
-        id: requestId,
-        nodeId,
-        providerTurnId: null,
-        nativeRequestRef: {
-          driver: input.driver,
-          nativeId: interactionId,
-          strength: "strong",
-        },
-        kind: "user_input",
         status: "pending",
         responseCapability: {
           type: "live",
@@ -3042,7 +2617,6 @@ export function projectPikeThreadSnapshot(input: {
       revision: input.snapshot.revision,
       activeCursor,
       hasCommittedGenesis: input.snapshot.has_committed_genesis,
-      planMode: input.snapshot.plan_mode ?? false,
       handoffRecordIds,
       compactionRecordIds,
     },

@@ -158,7 +158,7 @@ describe("Pike probe schema & catalog mapping (real golden fixtures)", () => {
     const settings = decodePikeSettings({});
     const { models: machineModels } = buildPikeModelsAndSubProviders(machineProbe, settings);
 
-    // Undecided workspace: untrusted, no workspaceModels, no project skills, only builtin slashCommands (/plan, /compact).
+    // Undecided workspace: untrusted, no workspaceModels, no project skills, only builtin slashCommands (/compact, /trust, /reload).
     const undecidedOverlay = buildPikeWorkspaceOverlay(
       machineProbe,
       machineModels,
@@ -169,15 +169,15 @@ describe("Pike probe schema & catalog mapping (real golden fixtures)", () => {
     assert.deepStrictEqual(undecidedOverlay.skills, []);
     assert.deepStrictEqual(
       undecidedOverlay.slashCommands.map((c) => c.name),
-      ["plan", "compact"],
+      ["compact", "trust", "reload"],
     );
     assert.deepStrictEqual(undecidedOverlay.slashCommands[0], {
-      name: "plan",
-      description: "Toggle Plan Mode or submit a prompt in read-only Plan Mode",
-      input: { hint: "[on|off|<prompt>]" },
+      name: "compact",
+      description: "Compact conversation history",
+      input: { hint: "[instructions]" },
     });
 
-    // projectTrustPolicy: "never" preserves builtin /plan and /compact while filtering project-scoped commands.
+    // projectTrustPolicy: "never" preserves builtin slash commands while filtering project-scoped commands.
     const neverTrustOverlay = buildPikeWorkspaceOverlay(
       machineProbe,
       machineModels,
@@ -186,7 +186,7 @@ describe("Pike probe schema & catalog mapping (real golden fixtures)", () => {
     );
     assert.deepStrictEqual(
       neverTrustOverlay.slashCommands.map((c) => c.name),
-      ["plan", "compact"],
+      ["compact", "trust", "reload"],
     );
 
     // Trusted workspace: exposes skills, builtin + project slashCommands, and workspaceModels including local_ws/ws-coder.
@@ -206,7 +206,7 @@ describe("Pike probe schema & catalog mapping (real golden fixtures)", () => {
     );
     assert.deepStrictEqual(
       trustedOverlay.slashCommands.map((c) => c.name),
-      ["plan", "compact", "audit", "skill:repo-skill"],
+      ["compact", "trust", "reload", "audit"],
     );
     assert.isDefined(trustedOverlay.workspaceModels);
     assert.deepStrictEqual(
@@ -271,5 +271,58 @@ describe("Pike probe schema & catalog mapping (real golden fixtures)", () => {
       (caps.optionDescriptors ?? []).map((d) => d.id),
       ["codemode", "cacheRetention"],
     );
+  });
+
+  it("maps display_name, short_description, and user_invocable: false on skills and defaults codemode to 'on'", () => {
+    const probe = decodePikeProbeResultJson(readFixture("05_probe_ready_catalog.json"));
+    const probeWithoutDefaultCodemode = { ...probe, default_codemode: "" };
+    const { models } = buildPikeModelsAndSubProviders(
+      probeWithoutDefaultCodemode,
+      decodePikeSettings({}),
+    );
+    const codemodeOption = models[0]?.capabilities?.optionDescriptors?.find(
+      (d) => d.id === "codemode",
+    );
+    assert.strictEqual(codemodeOption?.currentValue, "on");
+
+    const lines = readFixture("07_daemon_workspace_snapshot_undecided_and_trusted.jsonl")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { readonly dir: string; readonly frame: unknown });
+    const machineProbe = decodePikeDaemonProbeResponse(lines[1]!.frame);
+    const trustedWs = decodePikeDaemonWorkspaceResponse(lines[5]!.frame);
+    const augmentedWs = {
+      ...trustedWs,
+      skills: [
+        {
+          name: "internal-audit",
+          description: "Full description",
+          display_name: "Internal Audit",
+          short_description: "Short audit summary",
+          file_path: "/tmp/project/.pike/skills/internal-audit/SKILL.md",
+          scope: "project",
+          disable_model_invocation: false,
+          user_invocable: false,
+        },
+      ],
+    };
+    const overlay = buildPikeWorkspaceOverlay(
+      machineProbe,
+      models,
+      augmentedWs,
+      decodePikeSettings({}),
+    );
+    assert.deepStrictEqual(overlay.skills, [
+      {
+        name: "internal-audit",
+        path: "/tmp/project/.pike/skills/internal-audit/SKILL.md",
+        enabled: true,
+        scope: "project",
+        displayName: "Internal Audit",
+        shortDescription: "Short audit summary",
+        description: "Full description",
+        userInvocable: false,
+      },
+    ]);
   });
 });

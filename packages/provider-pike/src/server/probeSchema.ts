@@ -78,19 +78,22 @@ export type PikeProbeProjectTrustWire = typeof PikeProbeProjectTrustWire.Type;
 export const PikeProbeSkillWire = Schema.Struct({
   name: Schema.String,
   description: Schema.String,
+  display_name: Schema.optional(Schema.String),
+  short_description: Schema.optional(Schema.String),
   file_path: Schema.String,
   scope: Schema.String,
   disable_model_invocation: Schema.Boolean,
+  user_invocable: Schema.optional(Schema.Boolean),
 });
 export type PikeProbeSkillWire = typeof PikeProbeSkillWire.Type;
 
 export const PikeProbeSlashCommandWire = Schema.Struct({
   name: Schema.String,
   description: Schema.String,
-  kind: Schema.String,
-  scope: Schema.String,
+  input_hint: Schema.optional(Schema.String),
+  source: Schema.String,
+  scope: Schema.optional(Schema.String),
   file_path: Schema.optional(Schema.String),
-  argument_hint: Schema.optional(Schema.String),
 });
 export type PikeProbeSlashCommandWire = typeof PikeProbeSlashCommandWire.Type;
 
