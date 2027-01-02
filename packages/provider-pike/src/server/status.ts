@@ -1,4 +1,5 @@
-import { ProviderDriverKind, type ServerProviderCompatibilityAdvisory } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderCompatibilityAdvisory } from "@t3tools/contracts/server";
 import {
   brokenVersionDetail,
   noCompatibilityPolicy,

@@ -1,15 +1,13 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- deterministic SHA-256 handoff idempotency key for inject_history.
 import * as NodeCrypto from "node:crypto";
-import {
-  ProviderDriverKind,
-  type ModelSelection,
-  type OrchestrationV2ProviderCapabilities,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2ProviderThread,
-  type ProviderInstanceId,
-  type ProviderSessionId,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type { ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderThread,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import { brokenVersionDetail } from "@t3tools/provider-core/server/compatibility";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";

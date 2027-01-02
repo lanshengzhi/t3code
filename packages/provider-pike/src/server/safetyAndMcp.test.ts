@@ -6,24 +6,26 @@ import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { McpServerName } from "@t3tools/contracts/agentTools";
 import {
   EnvironmentId,
-  McpServerName,
   MessageId,
   NodeId,
   ProjectId,
-  ProviderInstanceId,
   ProviderSessionId,
   RunAttemptId,
   RunId,
   ThreadId,
-  type ModelSelection,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ProviderThread,
-  type OrchestrationV2RuntimeRequest,
-  type ProviderReplayTranscript,
-  type RuntimeMode,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2RuntimeRequest,
+  ProviderReplayTranscript,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
@@ -858,7 +860,6 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
 
         const hostResponses: Array<Record<string, unknown>> = [];
         let activeSocket: NodeNet.Socket | undefined;
-        let revision = 1;
 
         yield* Effect.acquireRelease(
           Effect.callback<NodeNet.Server>((resume) => {
@@ -1144,7 +1145,6 @@ describe("PikeAdapterV2 safety, approvals, MCP, and trust", () => {
         assert.strictEqual(answered?.approved, true);
 
         // 4. Open another request, then sever socket -> must settle pending request cleanly!
-        revision += 1;
         activeSocket!.write(
           JSON.stringify({
             type: "host_request",

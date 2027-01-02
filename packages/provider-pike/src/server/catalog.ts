@@ -1,12 +1,14 @@
-import {
-  type ModelCapabilities,
-  type ProviderOptionChoice,
-  type ProviderOptionDescriptor,
-  type ServerProviderModel,
-  type ServerProviderSkill,
-  type ServerProviderSlashCommand,
-  type ServerProviderSubProvider,
-} from "@t3tools/contracts";
+import type {
+  ModelCapabilities,
+  ProviderOptionChoice,
+  ProviderOptionDescriptor,
+} from "@t3tools/contracts/model";
+import type {
+  ServerProviderModel,
+  ServerProviderSkill,
+  ServerProviderSlashCommand,
+  ServerProviderSubProvider,
+} from "@t3tools/contracts/server";
 import { providerModelsFromSettings } from "@t3tools/provider-core/server/snapshotProbe";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as Equal from "effect/Equal";

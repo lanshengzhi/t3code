@@ -1,11 +1,11 @@
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import {
   isRuntimeModeAbove,
-  type ChatAttachment,
   type ProviderApprovalDecision,
   type ProviderApprovalOption,
   type ProviderRequestKind,
   type RuntimeMode,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerPolicy";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Schema from "effect/Schema";
 
